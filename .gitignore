@@ -1,0 +1,10 @@
+# Rust build artifacts
+rust_backend/target/
+**/*.rs.bk
+
+# C# / Visual Studio / MSBuild artifacts
+winforms_ui/bin/
+winforms_ui/obj/
+.vs/
+*.user
+*.suo

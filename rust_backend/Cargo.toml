@@ -1,0 +1,14 @@
+[package]
+name = "aula_rgb"
+version = "0.1.0"
+edition = "2021"
+description = "Rust HID RGB backend DLL for AULA S75 PRO mechanical keyboard"
+
+[lib]
+name = "aula_rgb"
+crate-type = ["cdylib"]
+
+[dependencies]
+hidapi = "2.6"
+cpal = "0.15"
+windows = { version = "0.54", features = ["Media_Control", "Storage_Streams", "Foundation"] }

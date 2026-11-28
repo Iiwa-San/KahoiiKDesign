@@ -1,0 +1,135 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace AulaRgbApp
+{
+    public enum ConnectionMode
+    {
+        Disconnected = 0,
+        Wired = 1,
+        Wireless24G = 2,
+        VirtualMock = 3,
+        BluetoothReadOnly = 4,
+        OtherDeviceReadOnly = 5
+    }
+
+    internal static class RustBridge
+    {
+        private const string DllName = "aula_rgb.dll";
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_init();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void aula_shutdown();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_connect();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_connect_virtual();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_get_frame_buffer(byte[] outRgb, int keyCount);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int aula_get_last_packet_hex(byte[] buf, int bufLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void aula_disconnect();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_get_connection_mode();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int aula_get_last_error(byte[] buf, int bufLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int aula_get_device_name(byte[] buf, int bufLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int aula_list_hid_devices(byte[] buf, int bufLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_set_solid_color(byte r, byte g, byte b);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_set_per_key_colors(byte[] rgbData, int keyCount);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_start_animation(byte animId, byte speed, byte brightness, byte r, byte g, byte b);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_stop_animation();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern float aula_get_audio_level();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_start_audio_gradient(
+            byte style, byte gradDir, byte sensitivity, byte brightness,
+            byte r1, byte g1, byte b1,
+            byte r2, byte g2, byte b2);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int aula_poll_now_playing_thumbnail(
+            byte[] titleBuf, int titleLen,
+            byte[] imgBuf, int imgMaxLen,
+            out int outImgLen);
+
+        public static bool PollNowPlaying(out string title, out byte[] thumbnailBytes)
+        {
+            var titleBuf = new byte[512];
+            var imgBuf = new byte[1024 * 1024]; // 1 MB max thumbnail
+            int res = aula_poll_now_playing_thumbnail(titleBuf, titleBuf.Length, imgBuf, imgBuf.Length, out int imgLen);
+            if (res == 1)
+            {
+                int nul = Array.IndexOf(titleBuf, (byte)0);
+                int tlen = nul >= 0 ? nul : titleBuf.Length;
+                title = Encoding.UTF8.GetString(titleBuf, 0, tlen);
+                if (imgLen > 0)
+                {
+                    thumbnailBytes = new byte[imgLen];
+                    Array.Copy(imgBuf, thumbnailBytes, imgLen);
+                }
+                else
+                {
+                    thumbnailBytes = Array.Empty<byte>();
+                }
+                return true;
+            }
+            title = string.Empty;
+            thumbnailBytes = Array.Empty<byte>();
+            return false;
+        }
+
+        public static string GetLastError()
+        {
+            var buf = new byte[1024];
+            int len = aula_get_last_error(buf, buf.Length);
+            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
+        }
+
+        public static string GetDeviceName()
+        {
+            var buf = new byte[512];
+            int len = aula_get_device_name(buf, buf.Length);
+            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : "Chưa kết nối";
+        }
+
+        public static string ListHidDevices()
+        {
+            var buf = new byte[16384];
+            int len = aula_list_hid_devices(buf, buf.Length);
+            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
+        }
+
+        public static string GetLastPacketHex()
+        {
+            var buf = new byte[512];
+            int len = aula_get_last_packet_hex(buf, buf.Length);
+            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
+        }
+    }
+}
