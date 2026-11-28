@@ -9,8 +9,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Kahoii K Design")]
 [assembly: AssemblyDescription("Kahoii K Design — Mechanical Keyboard RGB Studio")]
 [assembly: AssemblyCompany("Kahoii")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 namespace AulaRgbApp
 {
@@ -54,8 +54,9 @@ namespace AulaRgbApp
         }
 
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            bool startMinimized = Array.Exists(args, a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
             using (var mutex = new Mutex(true, "Local\\KahoiiKDesign_SingleInstance", out bool createdNew))
             using (var wakeupEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\KahoiiKDesign_Wakeup"))
             {
@@ -72,7 +73,7 @@ namespace AulaRgbApp
                 RustBridge.aula_init();
                 try
                 {
-                    var form = new MainForm();
+                    var form = new MainForm(startMinimized);
                     using (var stopEvent = new ManualResetEvent(false))
                     {
                         var listener = new Thread(() =>

@@ -66,6 +66,12 @@ namespace AulaRgbApp
         public static extern int aula_snow_clear_key(int ledIdx);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_trigger_reactive_key(int ledIdx);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_play_welcome_smiley();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_start_effect_ex(
             byte animId, byte colorMode, byte direction, byte speed, byte brightness,
             byte r1, byte g1, byte b1,
@@ -105,25 +111,32 @@ namespace AulaRgbApp
             byte r2, byte g2, byte b2);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_update_audio_params(
+            byte style, byte gradDir, byte colorMode, byte sensitivity, byte brightness,
+            byte r1, byte g1, byte b1,
+            byte r2, byte g2, byte b2);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         private static extern int aula_poll_now_playing_thumbnail(
             byte[] titleBuf, int titleLen,
             byte[] imgBuf, int imgMaxLen,
             out int outImgLen);
 
+        private static readonly byte[] SharedTitleBuf = new byte[512];
+        private static readonly byte[] SharedImgBuf = new byte[1024 * 1024];
+
         public static bool PollNowPlaying(out string title, out byte[] thumbnailBytes)
         {
-            var titleBuf = new byte[512];
-            var imgBuf = new byte[1024 * 1024]; // 1 MB max thumbnail
-            int res = aula_poll_now_playing_thumbnail(titleBuf, titleBuf.Length, imgBuf, imgBuf.Length, out int imgLen);
+            int res = aula_poll_now_playing_thumbnail(SharedTitleBuf, SharedTitleBuf.Length, SharedImgBuf, SharedImgBuf.Length, out int imgLen);
             if (res == 1)
             {
-                int nul = Array.IndexOf(titleBuf, (byte)0);
-                int tlen = nul >= 0 ? nul : titleBuf.Length;
-                title = Encoding.UTF8.GetString(titleBuf, 0, tlen);
+                int nul = Array.IndexOf(SharedTitleBuf, (byte)0);
+                int tlen = nul >= 0 ? nul : SharedTitleBuf.Length;
+                title = Encoding.UTF8.GetString(SharedTitleBuf, 0, tlen);
                 if (imgLen > 0)
                 {
                     thumbnailBytes = new byte[imgLen];
-                    Array.Copy(imgBuf, thumbnailBytes, imgLen);
+                    Array.Copy(SharedImgBuf, thumbnailBytes, imgLen);
                 }
                 else
                 {

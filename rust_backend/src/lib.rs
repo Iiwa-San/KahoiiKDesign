@@ -84,6 +84,13 @@ static LAST_CONNECT_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static LAST_RGB_CMD_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static AUDIO_FOCUS: AtomicU32 = AtomicU32::new(0);
+static AUDIO_STYLE: AtomicU32 = AtomicU32::new(4);
+static AUDIO_GRAD_DIR: AtomicU32 = AtomicU32::new(0);
+static AUDIO_COLOR_MODE: AtomicU32 = AtomicU32::new(0);
+static AUDIO_SENS: AtomicU32 = AtomicU32::new(5);
+static AUDIO_BRI: AtomicU32 = AtomicU32::new(90);
+static AUDIO_C1: AtomicU32 = AtomicU32::new(0x00B4FF);
+static AUDIO_C2: AtomicU32 = AtomicU32::new(0xFF3CA0);
 static SPECTRUM_BITS: [AtomicU32; 16] = [
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
@@ -592,7 +599,7 @@ fn render_animation_frame_ex(
                 }
             }
             // 11: Police / Strobe
-            _ => {
+            11 => {
                 let left = col < 8.0;
                 let phase = (t * spd * 4.5) % 2.0;
                 let active_left = phase < 1.0;
@@ -606,6 +613,114 @@ fn render_animation_frame_ex(
                 } else {
                     [0, 0, 0]
                 }
+            }
+            // 17: Cyber Matrix (neon digital rain with bright white-cyan heads)
+            17 => {
+                let col_seed = pseudo_hash((idx / 6) as u32 + 73);
+                let drop_spd = 3.0 + col_seed * 2.8;
+                let head = (t * spd * drop_spd + col_seed * 15.0) % 9.0;
+                let mut dist = head - row;
+                if dist < 0.0 {
+                    dist += 9.0;
+                }
+                if dist < 0.75 {
+                    let head_col = if color_mode == 2 { [210, 255, 240] } else { [240, 255, 255] };
+                    [(head_col[0] as f32 * bri) as u8, (head_col[1] as f32 * bri) as u8, (head_col[2] as f32 * bri) as u8]
+                } else if dist < 4.2 {
+                    let trail = (1.0 - dist / 4.2).powf(1.8);
+                    let base = if color_mode == 2 { [0, 255, 130] } else { c1 };
+                    [(base[0] as f32 * bri * trail) as u8, (base[1] as f32 * bri * trail) as u8, (base[2] as f32 * bri * trail) as u8]
+                } else {
+                    [0, 0, 0]
+                }
+            }
+            // 18: Heartbeat / ECG (double lub-dub pulse)
+            18 => {
+                let cycle = (t * spd * 0.95).fract();
+                let lub = (-((cycle - 0.18) * 18.0).powi(2)).exp();
+                let dub = (-((cycle - 0.34) * 22.0).powi(2)).exp() * 0.75;
+                let beat = (lub + dub).clamp(0.0, 1.0);
+                let sweep = (-(((pos_x - cycle * 1.4).abs()) * 6.0).powi(2)).exp();
+                let level = (0.06 + 0.94 * (beat * 0.75 + sweep * 0.55)).clamp(0.0, 1.0);
+                sample_color_mode(color_mode, pos_x, t * spd, bri * level, c1, c2)
+            }
+            // 19: Ocean Tide (swelling dual-sine wave with bright crest)
+            19 => {
+                let w1 = (axis_pos * 5.0 - t * spd * 2.2).sin();
+                let w2 = (axis_pos * 2.8 + pos_y * 1.6 - t * spd * 1.3).cos();
+                let tide = (0.5 + 0.25 * (w1 + w2)).clamp(0.0, 1.0);
+                let level = 0.15 + 0.85 * tide.powf(1.5);
+                let base = if color_mode == 2 {
+                    lerp_rgb([0, 90, 210], [180, 245, 255], tide)
+                } else {
+                    sample_color_mode(color_mode, tide, t * spd, 1.0, c1, c2)
+                };
+                [(base[0] as f32 * bri * level) as u8, (base[1] as f32 * bri * level) as u8, (base[2] as f32 * bri * level) as u8]
+            }
+            // 20: Plasma Nebula (organic 2D interference)
+            20 => {
+                let v1 = (col * 0.45 + t * spd * 1.4).sin();
+                let v2 = (row * 0.75 - t * spd * 1.1).sin();
+                let v3 = ((col * 0.35 + row * 0.55) + t * spd * 0.9).sin();
+                let p = ((v1 + v2 + v3) / 3.0 * 0.5 + 0.5).clamp(0.0, 1.0);
+                sample_color_mode(color_mode, p, t * spd * 0.6, bri * (0.35 + 0.65 * p), c1, c2)
+            }
+            // 21: Lightning Storm (moody sky + random bolt flashes)
+            21 => {
+                let bucket = (t * spd * 5.5) as u32;
+                let bolt_col = (pseudo_hash(bucket * 19 + 7) * 16.0) as usize;
+                let flash_gate = pseudo_hash(bucket * 43 + 13);
+                let is_bolt = flash_gate > 0.72 && ((idx / 6) as i32 - bolt_col as i32).abs() <= 1;
+                if is_bolt {
+                    let core = if (idx / 6) == bolt_col { 1.0 } else { 0.45 };
+                    let col_bolt = if color_mode == 0 { c1 } else { [210, 235, 255] };
+                    [(col_bolt[0] as f32 * bri * core) as u8, (col_bolt[1] as f32 * bri * core) as u8, (col_bolt[2] as f32 * bri * core) as u8]
+                } else {
+                    sample_color_mode(color_mode, pos_x, t * spd * 0.2, bri * 0.08, c1, c2)
+                }
+            }
+            // 22: Candy Carousel (rotating pinwheel around keyboard center)
+            22 => {
+                let dx = col - 7.75;
+                let dy = (row - 2.5) * 1.6;
+                let angle = dy.atan2(dx) / (2.0 * std::f32::consts::PI) + 0.5;
+                let dir_sign = if direction == 1 || direction == 3 { -1.0 } else { 1.0 };
+                let spin = (angle + dir_sign * t * spd * 0.45).rem_euclid(1.0);
+                sample_color_mode(color_mode, spin, t * spd, bri, c1, c2)
+            }
+            // 23: Meteor Shower (diagonal shooting streaks)
+            23 => {
+                let lane = ((col + row * 1.4) * 0.65).floor() as u32;
+                let seed = pseudo_hash(lane + 91);
+                let head = (t * spd * (5.0 + seed * 3.0) + seed * 20.0) % 22.0;
+                let pos = (15.5 - col) + row * 1.3;
+                let mut dist = head - pos;
+                if dist < 0.0 {
+                    dist += 22.0;
+                }
+                let trail = if dist < 4.5 { (1.0 - dist / 4.5).powf(1.8) } else { 0.03 };
+                sample_color_mode(color_mode, (1.0 - dist / 4.5).clamp(0.0, 1.0), t * spd, bri * trail, c1, c2)
+            }
+            // 24: Candlelight (warm organic flicker)
+            24 => {
+                let n = pseudo_hash((idx as u32).wrapping_add((t * spd * 6.0) as u32 * 53));
+                let breath = 0.72 + 0.28 * (t * spd * 2.1 + pseudo_hash(idx as u32) * 6.28).sin();
+                let level = (breath * (0.65 + 0.35 * n)).clamp(0.0, 1.0);
+                let warm = if color_mode == 2 { [255, 145, 45] } else { c1 };
+                [(warm[0] as f32 * bri * level) as u8, (warm[1] as f32 * bri * level) as u8, (warm[2] as f32 * bri * level) as u8]
+            }
+            // 25: DNA Helix (two intertwining sine strands)
+            _ => {
+                let s1_y = 2.5 + 2.2 * (col * 0.55 - t * spd * 2.4).sin();
+                let s2_y = 2.5 - 2.2 * (col * 0.55 - t * spd * 2.4).sin();
+                let d1 = (-(row - s1_y).powi(2) * 1.4).exp();
+                let d2 = (-(row - s2_y).powi(2) * 1.4).exp();
+                let p1 = if color_mode == 2 { hsv_to_rgb(col / 15.5 + t * 0.2, 1.0, 1.0) } else { c1 };
+                let p2 = if color_mode == 2 { hsv_to_rgb(col / 15.5 + t * 0.2 + 0.5, 1.0, 1.0) } else { c2 };
+                let r = ((p1[0] as f32 * d1 + p2[0] as f32 * d2).min(255.0) * bri) as u8;
+                let g = ((p1[1] as f32 * d1 + p2[1] as f32 * d2).min(255.0) * bri) as u8;
+                let b = ((p1[2] as f32 * d1 + p2[2] as f32 * d2).min(255.0) * bri) as u8;
+                [r.max((c1[0] as f32 * bri * 0.04) as u8), g.max((c1[1] as f32 * bri * 0.04) as u8), b.max((c1[2] as f32 * bri * 0.04) as u8)]
             }
         };
     }
@@ -733,11 +848,11 @@ struct AudioAnalyzer {
     bands: [f32; 16],
     coeffs: [f32; 16],
     band_gains: [f32; 16],
-    sens: f32,
 }
 
 impl AudioAnalyzer {
     fn new(sample_rate: f32, sensitivity: u8) -> Self {
+        AUDIO_SENS.store(sensitivity as u32, Ordering::Relaxed);
         const RING_LEN: usize = 1024;
         let mut coeffs = [0.0f32; 16];
         let mut band_gains = [1.0f32; 16];
@@ -770,7 +885,6 @@ impl AudioAnalyzer {
             bands: [0.0f32; 16],
             coeffs,
             band_gains,
-            sens: 0.50 + (sensitivity.clamp(1, 10) as f32 / 10.0) * 2.10,
         }
     }
 
@@ -816,7 +930,8 @@ impl AudioAnalyzer {
             return;
         }
 
-        self.envelope = (rms * 7.5 * self.sens).clamp(0.0, 1.0);
+        let live_sens = 0.50 + (AUDIO_SENS.load(Ordering::Relaxed).clamp(1, 10) as f32 / 10.0) * 2.10;
+        self.envelope = (rms * 7.5 * live_sens).clamp(0.0, 1.0);
         set_audio_level(self.envelope);
 
         // 16-band Hann-windowed Goertzel spectrum with focus weighting
@@ -840,7 +955,7 @@ impl AudioAnalyzer {
                 3 => if b >= 11 { 1.85 } else if b >= 9 { 0.85 } else { 0.20 },
                 _ => 1.0,
             };
-            self.bands[b] = (mag * 9.5 * self.sens * self.band_gains[b] * focus_mul).clamp(0.0, 1.0);
+            self.bands[b] = (mag * 9.5 * live_sens * self.band_gains[b] * focus_mul).clamp(0.0, 1.0);
         }
         set_spectrum_bands(&self.bands);
     }
@@ -923,7 +1038,9 @@ fn spawn_wasapi_loopback(
 fn vendor_brand_name(vid: u16) -> Option<&'static str> {
     match vid {
         0x258A => Some("AULA / BY Tech"),
-        0x3554 => Some("AULA / Compx"),
+        0x3554 => Some("AULA / Compx / Xingmeng"),
+        0x320F => Some("Leobog / Ajazz"),
+        0x248A => Some("Royal Kludge"),
         0x3434 => Some("Keychron"),
         0x3151 => Some("Akko / MonsGeek"),
         0x1532 => Some("Razer"),
@@ -953,9 +1070,10 @@ fn probe_wired(api: &HidApi) -> Option<(HidDevice, String)> {
 }
 
 fn probe_dongle(api: &HidApi) -> Option<(HidDevice, String)> {
+    const DONGLE_PIDS: &[u16] = &[DONGLE_PID, 0xFA0A];
     for info in api.device_list() {
         if info.vendor_id() == DONGLE_VID
-            && info.product_id() == DONGLE_PID
+            && DONGLE_PIDS.contains(&info.product_id())
             && info.usage_page() == DONGLE_USAGE_PAGE
         {
             if let Ok(dev) = info.open_device(api) {
@@ -1753,6 +1871,65 @@ pub extern "C" fn aula_start_multi_layers(
     0
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+}
+
+static REACTIVE_PULSES: OnceLock<Mutex<Vec<(f32, f32, f32)>>> = OnceLock::new();
+
+fn reactive_pulses() -> &'static Mutex<Vec<(f32, f32, f32)>> {
+    REACTIVE_PULSES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+const VK_TO_LED: &[(i32, usize)] = &[
+    // Row 0: Esc, F1..F12, Del
+    (0x1B, 0), (0x70, 6), (0x71, 12), (0x72, 18), (0x73, 24),
+    (0x74, 30), (0x75, 36), (0x76, 42), (0x77, 48),
+    (0x78, 54), (0x79, 60), (0x7A, 66), (0x7B, 72), (0x2E, 78),
+    // Row 1: `, 1..0, -, =, Backspace, Home
+    (0xC0, 1), (0x31, 7), (0x32, 13), (0x33, 19), (0x34, 25), (0x35, 31),
+    (0x36, 37), (0x37, 43), (0x38, 49), (0x39, 55), (0x30, 61), (0xBD, 67),
+    (0xBB, 73), (0x08, 79), (0x24, 91),
+    // Row 2: Tab, Q..], \, PgUp
+    (0x09, 2), (0x51, 8), (0x57, 14), (0x45, 20), (0x52, 26), (0x54, 32),
+    (0x59, 38), (0x55, 44), (0x49, 50), (0x4F, 56), (0x50, 62), (0xDB, 68),
+    (0xDD, 74), (0xDC, 80), (0x21, 92),
+    // Row 3: Caps, A..', Enter, PgDn
+    (0x14, 3), (0x41, 9), (0x53, 15), (0x44, 21), (0x46, 27), (0x47, 33),
+    (0x48, 39), (0x4A, 45), (0x4B, 51), (0x4C, 57), (0xBA, 63), (0xDE, 69),
+    (0x0D, 81), (0x22, 93),
+    // Row 4: LShift, Z../, RShift, Up, End
+    (0xA0, 4), (0x5A, 10), (0x58, 16), (0x43, 22), (0x56, 28), (0x42, 34),
+    (0x4E, 40), (0x4D, 46), (0xBC, 52), (0xBE, 58), (0xBF, 64), (0xA1, 76),
+    (0x26, 82), (0x23, 94),
+    // Row 5: LCtrl, LWin, LAlt, Space, RAlt, RCtrl, Left, Down, Right
+    (0xA2, 5), (0x5B, 11), (0xA4, 17), (0x20, 35), (0xA5, 59), (0xA3, 71),
+    (0x25, 77), (0x28, 83), (0x27, 89),
+];
+
+fn push_reactive_pulse(led_idx: usize) {
+    let col = (led_idx / 6).min(15);
+    let row = led_idx % 6;
+    let px = physical_col_x(col, row);
+    if let Ok(mut q) = reactive_pulses().lock() {
+        q.push((px, row as f32, 0.0));
+        if q.len() > 28 {
+            let excess = q.len() - 28;
+            q.drain(0..excess);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn aula_trigger_reactive_key(led_idx: i32) -> i32 {
+    if led_idx < 0 || led_idx >= 96 {
+        return -1;
+    }
+    push_reactive_pulse(led_idx as usize);
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn aula_snow_clear_key(led_idx: i32) -> i32 {
     if led_idx < 0 || led_idx >= 96 {
@@ -1793,7 +1970,13 @@ pub extern "C" fn aula_start_effect_ex(
         if let Ok(mut g) = snow_grid().lock() {
             *g = [[0u8; 6]; 16];
         }
+    } else if (14..=16).contains(&anim_id) {
+        if let Ok(mut q) = reactive_pulses().lock() {
+            q.clear();
+        }
     }
+
+    let mut prev_vk_down = vec![false; VK_TO_LED.len()];
 
     // Snowfall state (used when anim_id == 13)
     struct Flake {
@@ -1874,11 +2057,154 @@ pub extern "C" fn aula_start_effect_ex(
                 ];
             }
             out
+        } else if (14..=16).contains(&anim_id) {
+            // Poll real keystrokes globally (works even when minimized)
+            for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
+                let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+                if down && !prev_vk_down[i] {
+                    push_reactive_pulse(led_idx);
+                }
+                prev_vk_down[i] = down;
+            }
+
+            let bri = (brightness.clamp(0, 100) as f32) / 100.0;
+            let spd_mul = 0.55 + (speed.clamp(1, 10) as f32) * 0.22;
+            let max_age = 1.8 / spd_mul.max(0.5);
+
+            let mut pulses = reactive_pulses().lock().unwrap();
+            for p in pulses.iter_mut() {
+                p.2 += dt;
+            }
+            pulses.retain(|p| p.2 <= max_age);
+
+            let mut out = [[0u8; 3]; MAX_KEYS];
+            for (idx, cell) in out.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                let col_idx = idx / 6;
+                let row_idx = idx % 6;
+                let kx = physical_col_x(col_idx, row_idx);
+                let ky = row_idx as f32;
+
+                let mut energy = 0.0f32;
+                let mut best_age = 0.0f32;
+                for &(px, py, age) in pulses.iter() {
+                    let fade = (1.0 - (age / max_age)).clamp(0.0, 1.0);
+                    let dx = (kx - px).abs();
+                    let dy = (ky - py).abs();
+                    let hit = match anim_id {
+                        // 14: Reactive Ripple (expanding circular wave)
+                        14 => {
+                            let dist = (dx * dx + dy * dy * 1.4).sqrt();
+                            let radius = age * 14.0 * spd_mul;
+                            let ring = (-((dist - radius) * 1.35).powi(2)).exp();
+                            ring * fade
+                        }
+                        // 15: Reactive Fade (single key glow + soft neighbor halo)
+                        15 => {
+                            let dist2 = dx * dx + dy * dy;
+                            (-dist2 * 2.2).exp() * fade.powf(1.3)
+                        }
+                        // 16: Reactive Laser (0=Horizontal, 1=Vertical, 2=Cross)
+                        _ => {
+                            let beam_len = age * 18.0 * spd_mul;
+                            let h_beam = if direction != 1 && dy < 0.65 && dx <= beam_len {
+                                (1.0 - dx / (beam_len + 0.5)).powf(0.6)
+                            } else {
+                                0.0
+                            };
+                            let v_beam = if direction != 0 && dx < 0.75 && dy <= beam_len * 0.6 {
+                                (1.0 - dy / (beam_len * 0.6 + 0.5)).powf(0.6)
+                            } else {
+                                0.0
+                            };
+                            h_beam.max(v_beam) * fade
+                        }
+                    };
+                    if hit > energy {
+                        energy = hit;
+                        best_age = age;
+                    }
+                }
+
+                let level = (0.04 + 0.96 * energy).clamp(0.0, 1.0);
+                let base = if color_mode == 2 {
+                    hsv_to_rgb((kx / 15.5) * 0.6 + best_age * 0.5 + t * 0.08, 1.0, 1.0)
+                } else if color_mode == 1 {
+                    lerp_rgb(c1, c2, (1.0 - energy).clamp(0.0, 1.0))
+                } else {
+                    c1
+                };
+                *cell = [
+                    (base[0] as f32 * bri * level) as u8,
+                    (base[1] as f32 * bri * level) as u8,
+                    (base[2] as f32 * bri * level) as u8,
+                ];
+            }
+            out
         } else {
             render_animation_frame_ex(
                 anim_id, color_mode, direction, t, speed, brightness, c1, c2,
             )
         }
+    });
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn aula_play_welcome_smiley() -> i32 {
+    let mode = match ensure_rgb_ready() {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+
+    spawn_frame_worker(mode, move |t, _dt| {
+        let mut frame = [[0u8; 3]; MAX_KEYS];
+        let env = if t < 0.30 {
+            (t / 0.30).clamp(0.0, 1.0)
+        } else if t > 2.30 {
+            (1.0 - (t - 2.30) / 0.30).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let blink1 = (0.75..=0.95).contains(&t);
+        let blink2 = (1.50..=1.72).contains(&t);
+        let eyes_closed = blink1 || blink2;
+
+        // Eyes: col 4 (4, R) and col 10 (0, P)
+        let eye_col = [0u8, 225u8, 255u8];
+        let eye_keys: &[(usize, usize)] = if eyes_closed {
+            &[(4, 2), (5, 2), (9, 2), (10, 2)] // Flat closed eyes "-"
+        } else {
+            &[(4, 1), (4, 2), (10, 1), (10, 2)] // Tall open eyes
+        };
+        for &(c, r) in eye_keys {
+            frame[c * 6 + r] = [
+                (eye_col[0] as f32 * env) as u8,
+                (eye_col[1] as f32 * env) as u8,
+                (eye_col[2] as f32 * env) as u8,
+            ];
+        }
+
+        // Cute rosy cheeks on S (2, 3) and ' (11, 3)
+        for &(c, r) in &[(2usize, 3usize), (11, 3)] {
+            frame[c * 6 + r] = [
+                (255.0 * 0.45 * env) as u8,
+                (90.0 * 0.45 * env) as u8,
+                (160.0 * 0.45 * env) as u8,
+            ];
+        }
+
+        // Smile curve: D (3,3), V..,(4..8, 4), ; (10,3)
+        let smile_col = [255u8, 215u8, 70u8];
+        for &(c, r) in &[(3usize, 3usize), (10, 3), (4, 4), (5, 4), (6, 4), (7, 4), (8, 4)] {
+            frame[c * 6 + r] = [
+                (smile_col[0] as f32 * env) as u8,
+                (smile_col[1] as f32 * env) as u8,
+                (smile_col[2] as f32 * env) as u8,
+            ];
+        }
+
+        frame
     });
     0
 }
@@ -1991,6 +2317,48 @@ pub extern "C" fn aula_poll_now_playing_thumbnail(
     }
 }
 
+fn store_audio_params(
+    style: u8,
+    grad_dir: u8,
+    color_mode: u8,
+    sensitivity: u8,
+    brightness: u8,
+    r1: u8,
+    g1: u8,
+    b1: u8,
+    r2: u8,
+    g2: u8,
+    b2: u8,
+) {
+    AUDIO_STYLE.store(style as u32, Ordering::Relaxed);
+    AUDIO_GRAD_DIR.store(grad_dir as u32, Ordering::Relaxed);
+    AUDIO_COLOR_MODE.store(color_mode as u32, Ordering::Relaxed);
+    AUDIO_SENS.store(sensitivity as u32, Ordering::Relaxed);
+    AUDIO_BRI.store(brightness as u32, Ordering::Relaxed);
+    AUDIO_C1.store(((r1 as u32) << 16) | ((g1 as u32) << 8) | (b1 as u32), Ordering::Relaxed);
+    AUDIO_C2.store(((r2 as u32) << 16) | ((g2 as u32) << 8) | (b2 as u32), Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn aula_update_audio_params(
+    style: u8,
+    grad_dir: u8,
+    color_mode: u8,
+    sensitivity: u8,
+    brightness: u8,
+    r1: u8,
+    g1: u8,
+    b1: u8,
+    r2: u8,
+    g2: u8,
+    b2: u8,
+) -> i32 {
+    store_audio_params(
+        style, grad_dir, color_mode, sensitivity, brightness, r1, g1, b1, r2, g2, b2,
+    );
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn aula_start_audio_gradient(
     style: u8,
@@ -2010,8 +2378,9 @@ pub extern "C" fn aula_start_audio_gradient(
         Err(e) => return e,
     };
 
-    let c1 = [r1, g1, b1];
-    let c2 = [r2, g2, b2];
+    store_audio_params(
+        style, grad_dir, color_mode, sensitivity, brightness, r1, g1, b1, r2, g2, b2,
+    );
 
     spawn_frame_worker_with_init(mode, move |thread_stop| {
         let _audio_stream = spawn_wasapi_loopback(thread_stop, sensitivity);
@@ -2040,8 +2409,17 @@ pub extern "C" fn aula_start_audio_gradient(
                 smooth_bands[b] += (blended - smooth_bands[b]) * a;
             }
 
+            let cur_style = AUDIO_STYLE.load(Ordering::Relaxed) as u8;
+            let cur_dir = AUDIO_GRAD_DIR.load(Ordering::Relaxed) as u8;
+            let cur_cm = AUDIO_COLOR_MODE.load(Ordering::Relaxed) as u8;
+            let cur_bri = AUDIO_BRI.load(Ordering::Relaxed) as u8;
+            let p1 = AUDIO_C1.load(Ordering::Relaxed);
+            let p2 = AUDIO_C2.load(Ordering::Relaxed);
+            let cur_c1 = [((p1 >> 16) & 0xFF) as u8, ((p1 >> 8) & 0xFF) as u8, (p1 & 0xFF) as u8];
+            let cur_c2 = [((p2 >> 16) & 0xFF) as u8, ((p2 >> 8) & 0xFF) as u8, (p2 & 0xFF) as u8];
+
             render_audio_gradient_frame(
-                style, grad_dir, color_mode, t, smooth_lvl, &smooth_bands, brightness, c1, c2,
+                cur_style, cur_dir, cur_cm, t, smooth_lvl, &smooth_bands, cur_bri, cur_c1, cur_c2,
             )
         }
     });

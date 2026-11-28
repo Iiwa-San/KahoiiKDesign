@@ -52,6 +52,8 @@ namespace AulaRgbApp
         private Label lblRedVal, lblGreenVal, lblBlueVal, lblHex, lblBriVal, lblSpdVal;
         private ModernDropdown cbRustAnim;
         private ModernDropdown cbWaveDir;
+        private ModernDropdown cbLaserMode;
+        private Label lblLaserMode;
         private ModernButton btnPlayPause;
         private ModernButton btnStopEffect;
         private bool isPlaying;
@@ -101,19 +103,29 @@ namespace AulaRgbApp
         private const string AppBrandName = "Kahoii K Design";
         private Timer hotPlugTimer;
         private Timer animDebounceTimer;
+        private Timer welcomeTimer;
         private DateTime lastButtonActionUtc = DateTime.MinValue;
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
         private bool shownTrayTip;
+        private bool isAudioStreamActive;
+        private int activeProfileIndex;
+        private ModernDropdown cbProfile;
+        private CheckBox chkAutoStart;
         private string activeRunMode = "none"; // "none", "static", "effect", "perkey"
         private bool isLoadingSettings;
-        private static string SettingsFilePath => Path.Combine(
+        private static string AppDataDir => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "KahoiiKDesign",
-            "settings.ini");
+            "KahoiiKDesign");
+        private static string GetProfilePath(int profileIdx) => Path.Combine(
+            AppDataDir,
+            profileIdx <= 0 ? "settings.ini" : $"profile_{profileIdx}.ini");
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
 
         private void ApplyTitleBarTheme()
         {
@@ -139,7 +151,7 @@ namespace AulaRgbApp
             ApplyTitleBarTheme();
         }
 
-        public MainForm()
+        public MainForm(bool startMinimized = false)
         {
             Text = $"{AppBrandName} - Chưa kết nối";
             Size = new Size(1020, 732);
@@ -155,7 +167,7 @@ namespace AulaRgbApp
 
             BuildUi();
             TryConnect();
-            LoadSettings();
+            LoadSettings(startMinimized);
 
             try
             {
@@ -164,6 +176,11 @@ namespace AulaRgbApp
             catch { }
 
             InitializeTray();
+            if (startMinimized)
+            {
+                Shown += (s, e) => MinimizeToTray(showTip: false);
+            }
+            Shown += async (s, e) => await CheckForUpdatesAsync();
 
             hotPlugTimer = new Timer { Interval = 2500 };
             hotPlugTimer.Tick += (s, e) =>
@@ -258,11 +275,17 @@ namespace AulaRgbApp
             trayIcon.DoubleClick += (s, e) => RestoreFromTray();
         }
 
-        private void MinimizeToTray()
+        private void MinimizeToTray(bool showTip = true)
         {
             ShowInTaskbar = false;
             Hide();
-            if (!shownTrayTip)
+            try
+            {
+                GC.Collect(1, GCCollectionMode.Optimized, false);
+                SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+            }
+            catch { }
+            if (showTip && !shownTrayTip)
             {
                 shownTrayTip = true;
                 trayIcon?.ShowBalloonTip(2000, AppBrandName, "Ứng dụng đang chạy thu gọn ở khay hệ thống để duy trì LED.", ToolTipIcon.Info);
@@ -302,6 +325,8 @@ namespace AulaRgbApp
             hotPlugTimer?.Dispose();
             animDebounceTimer?.Stop();
             animDebounceTimer?.Dispose();
+            welcomeTimer?.Stop();
+            welcomeTimer?.Dispose();
             previewTimer?.Stop();
             previewTimer?.Dispose();
             mediaPollTimer?.Stop();
@@ -428,10 +453,10 @@ namespace AulaRgbApp
                 var nb = new ModernButton
                 {
                     Text = tabTitles[i],
-                    Size = new Size(idx == 1 ? 210 : 170, 34),
-                    Margin = new Padding(0, 0, 8, 0),
+                    Size = new Size(idx == 1 ? 185 : 158, 34),
+                    Margin = new Padding(0, 0, 6, 0),
                     CornerRadius = 8,
-                    Font = new Font("Segoe UI Semibold", 9.2f),
+                    Font = new Font("Segoe UI Semibold", 9.0f),
                     BaseColor = idx == 0 ? Accent : BgCard,
                     ForeColor = TextPrimary
                 };
@@ -439,6 +464,47 @@ namespace AulaRgbApp
                 navButtons.Add(nb);
                 navFlow.Controls.Add(nb);
             }
+
+            var rightNav = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = new Padding(0, 2, 0, 0),
+                BackColor = Color.Transparent
+            };
+
+            cbProfile = new ModernDropdown
+            {
+                Size = new Size(106, 30),
+                Margin = new Padding(0, 0, 6, 0)
+            };
+            cbProfile.SetItems(new[] { "Mặc định", "Profile 1", "Profile 2", "Profile 3" });
+            cbProfile.SelectedIndex = 0;
+            cbProfile.SelectedIndexChanged += (s, e) => SwitchProfile(cbProfile.SelectedIndex);
+
+            var btnExportPreset = MakeButton("Xuất", BgCard, 56, 30);
+            btnExportPreset.Margin = new Padding(0, 0, 6, 0);
+            btnExportPreset.Click += (s, e) => ExportPreset();
+
+            var btnImportPreset = MakeButton("Nhập", BgCard, 56, 30);
+            btnImportPreset.Margin = new Padding(0, 0, 10, 0);
+            btnImportPreset.Click += (s, e) => ImportPreset();
+
+            chkAutoStart = new CheckBox
+            {
+                Text = "Khởi động cùng Win",
+                AutoSize = true,
+                ForeColor = TextMuted,
+                Font = new Font("Segoe UI", 8.6f),
+                Margin = new Padding(0, 6, 0, 0),
+                Checked = IsAutoStartEnabled()
+            };
+            chkAutoStart.CheckedChanged += (s, e) => SetAutoStartEnabled(chkAutoStart.Checked);
+
+            rightNav.Controls.AddRange(new Control[] { cbProfile, btnExportPreset, btnImportPreset, chkAutoStart });
+            navBar.Controls.Add(rightNav);
             navBar.Controls.Add(navFlow);
             navBar.Controls.Add(navBorder);
 
@@ -742,7 +808,19 @@ namespace AulaRgbApp
                 "10. Aurora (Cực quang)",
                 "11. Police Strobe (Đỏ - Xanh)",
                 "12. Spectrum Equalizer (Audio Sync)",
-                "13. Snowfall (Tuyết rơi xếp lớp)"
+                "13. Snowfall (Tuyết rơi xếp lớp)",
+                "14. Reactive Ripple (Nhấn phím lan tỏa)",
+                "15. Reactive Fade (Nhấn phím sáng tắt dần)",
+                "16. Reactive Laser (Nhấn phím bắn tia)",
+                "17. Cyber Matrix (Mưa số Neon)",
+                "18. Heartbeat ECG (Nhịp tim ECG)",
+                "19. Ocean Tide (Sóng biển dạt bờ)",
+                "20. Plasma Nebula (Tinh vân Plasma)",
+                "21. Lightning Storm (Sấm sét giông bão)",
+                "22. Candy Carousel (Vòng quay xoáy màu)",
+                "23. Meteor Shower (Mưa sao băng)",
+                "24. Candlelight (Ánh nến ấm áp)",
+                "25. DNA Helix (Xoắn kép DNA)"
             });
             cbRustAnim.SelectedIndex = 0;
 
@@ -780,6 +858,34 @@ namespace AulaRgbApp
                 if (isPlaying && !IsSpectrumEqualizerSelected()) StartCurrentAnimation();
             };
             pnlRightNormalAnim.Controls.Add(cbWaveDir);
+
+            lblLaserMode = new Label
+            {
+                Text = "Kiểu tia:",
+                Location = new Point(20, 12),
+                AutoSize = true,
+                ForeColor = TextMuted,
+                Visible = false
+            };
+            pnlRightNormalAnim.Controls.Add(lblLaserMode);
+            cbLaserMode = new ModernDropdown
+            {
+                Location = new Point(148, 6),
+                Size = new Size(296, 30),
+                Visible = false
+            };
+            cbLaserMode.SetItems(new[]
+            {
+                "Tia ngang",
+                "Tia dọc",
+                "Tia chữ thập"
+            });
+            cbLaserMode.SelectedIndex = 2;
+            cbLaserMode.SelectedIndexChanged += (s, e) =>
+            {
+                if (isPlaying && !IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+            pnlRightNormalAnim.Controls.Add(cbLaserMode);
 
             (slBrightness, lblBriVal) = AddSliderRow(pnlRightNormalAnim, "Độ sáng (%)", 56, 0, 100, 85, Accent);
             slBrightness.ValueChanged += (s, e) =>
@@ -827,7 +933,7 @@ namespace AulaRgbApp
             cbAudioStyle.SelectedIndexChanged += (s, e) =>
             {
                 UpdateDirectionVisibility();
-                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+                if (isPlaying && IsSpectrumEqualizerSelected()) HotUpdateAudioParams();
             };
 
             pnlRightAudioEq.Controls.Add(new Label
@@ -879,21 +985,21 @@ namespace AulaRgbApp
             cbGradDir.SelectedIndex = 0;
             cbGradDir.SelectedIndexChanged += (s, e) =>
             {
-                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+                if (isPlaying && IsSpectrumEqualizerSelected()) HotUpdateAudioParams();
             };
 
             (slAudioSens, lblAudioSensVal) = AddSliderRow(pnlRightAudioEq, "Độ nhạy Beat (1 - 10)", 112, 1, 10, 5, Accent);
             slAudioSens.ValueChanged += (s, e) =>
             {
                 lblAudioSensVal.Text = slAudioSens.Value.ToString();
-                if (isPlaying && IsSpectrumEqualizerSelected()) ScheduleAnimationRestart();
+                if (isPlaying && IsSpectrumEqualizerSelected()) HotUpdateAudioParams();
             };
 
             (slAudioBri, lblAudioBriVal) = AddSliderRow(pnlRightAudioEq, "Độ sáng (%)", 166, 0, 100, 90, Accent);
             slAudioBri.ValueChanged += (s, e) =>
             {
                 lblAudioBriVal.Text = slAudioBri.Value + "%";
-                if (isPlaying && IsSpectrumEqualizerSelected()) ScheduleAnimationRestart();
+                if (isPlaying && IsSpectrumEqualizerSelected()) HotUpdateAudioParams();
             };
 
             pnlRightAudioEq.Controls.Add(MakeMutedLabel("Mức âm thanh (Live Audio Level):", new Point(20, 222)));
@@ -955,8 +1061,30 @@ namespace AulaRgbApp
             page.Controls.Add(rightCard);
         }
 
+        private void HotUpdateAudioParams()
+        {
+            if (!isAudioStreamActive)
+            {
+                StartCurrentAnimation();
+                return;
+            }
+            byte[] styleMap = { 4, 1, 2, 3 };
+            int sIdx = Math.Max(0, Math.Min(3, cbAudioStyle.SelectedIndex));
+            RustBridge.aula_update_audio_params(
+                styleMap[sIdx],
+                (byte)Math.Max(0, cbGradDir.SelectedIndex),
+                activeColorMode,
+                (byte)slAudioSens.Value,
+                (byte)slAudioBri.Value,
+                solidColor1.R, solidColor1.G, solidColor1.B,
+                solidColor2.R, solidColor2.G, solidColor2.B
+            );
+            SaveSettings();
+        }
+
         private void StartCurrentAnimation()
         {
+            welcomeTimer?.Stop();
             if (IsSpectrumEqualizerSelected())
             {
                 byte[] styleMap = { 4, 1, 2, 3 };
@@ -974,6 +1102,7 @@ namespace AulaRgbApp
                 );
                 if (res == 0)
                 {
+                    isAudioStreamActive = true;
                     SetPlayingState(true);
                     activeRunMode = "effect";
                     SaveSettings();
@@ -981,14 +1110,18 @@ namespace AulaRgbApp
                 }
                 else
                 {
+                    isAudioStreamActive = false;
                     SetPlayingState(false);
                     CheckResult(res, string.Empty);
                 }
                 return;
             }
 
+            isAudioStreamActive = false;
             byte animId = (byte)(cbRustAnim.SelectedIndex + 1);
-            byte waveDir = (byte)Math.Max(0, cbWaveDir.SelectedIndex);
+            byte waveDir = animId == 16
+                ? (byte)Math.Max(0, cbLaserMode.SelectedIndex)
+                : (byte)Math.Max(0, cbWaveDir.SelectedIndex);
             int animRes = RustBridge.aula_start_effect_ex(
                 animId,
                 activeColorMode,
@@ -1061,10 +1194,14 @@ namespace AulaRgbApp
             if (cbRustAnim != null && lblWaveDir != null && cbWaveDir != null)
             {
                 int idx = cbRustAnim.SelectedIndex;
-                // Only Wave (0), Diagonal Neon Wave (3), Center Pulse (4), and Scanner (7) use direction
-                bool showWaveDir = (idx == 0 || idx == 3 || idx == 4 || idx == 7);
+                // Wave (0), Diagonal Neon Wave (3), Center Pulse (4), Scanner (7), Ocean Tide (18), Candy Carousel (21)
+                bool showWaveDir = (idx == 0 || idx == 3 || idx == 4 || idx == 7 || idx == 18 || idx == 21);
                 lblWaveDir.Visible = showWaveDir;
                 cbWaveDir.Visible = showWaveDir;
+
+                bool showLaserMode = (idx == 15);
+                if (lblLaserMode != null) lblLaserMode.Visible = showLaserMode;
+                if (cbLaserMode != null) cbLaserMode.Visible = showLaserMode;
             }
             if (cbAudioStyle != null && lblGradDir != null && cbGradDir != null)
             {
@@ -1090,7 +1227,8 @@ namespace AulaRgbApp
             if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
             if (isPlaying)
             {
-                ScheduleAnimationRestart();
+                if (isAudioStreamActive && IsSpectrumEqualizerSelected()) HotUpdateAudioParams();
+                else ScheduleAnimationRestart();
             }
             else if (!IsSpectrumEqualizerSelected())
             {
@@ -1100,6 +1238,7 @@ namespace AulaRgbApp
 
         private void ApplyStaticColorNow()
         {
+            welcomeTimer?.Stop();
             int bri = slBrightness != null ? slBrightness.Value : 100;
             int res = RustBridge.aula_set_static_ex(
                 activeColorMode,
@@ -1121,6 +1260,7 @@ namespace AulaRgbApp
         private void SetPlayingState(bool playing)
         {
             isPlaying = playing;
+            if (!playing) isAudioStreamActive = false;
             if (btnPlayPause == null) return;
             if (playing)
             {
@@ -1797,8 +1937,11 @@ namespace AulaRgbApp
                     cap.Cursor = Cursors.Hand;
                     cap.MouseDown += (s, e) =>
                     {
-                        if (cbRustAnim != null && cbRustAnim.SelectedIndex == 12)
+                        if (cbRustAnim == null) return;
+                        if (cbRustAnim.SelectedIndex == 12)
                             RustBridge.aula_snow_clear_key(cap.LedIndex);
+                        else if (cbRustAnim.SelectedIndex >= 13)
+                            RustBridge.aula_trigger_reactive_key(cap.LedIndex);
                     };
                 }
                 targetList.Add(cap);
@@ -1808,6 +1951,7 @@ namespace AulaRgbApp
 
         private void SendPerKeyColors()
         {
+            welcomeTimer?.Stop();
             SetPlayingState(false);
             const int keysPerLayer = 96;
             byte[] payload = new byte[LayerCount * keysPerLayer * 3];
@@ -1849,12 +1993,112 @@ namespace AulaRgbApp
             return fallback;
         }
 
-        private void SaveSettings()
+        private const string AutoStartRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+        private static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AutoStartRegPath, false))
+                {
+                    return key?.GetValue("KahoiiKDesign") != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        private void SetAutoStartEnabled(bool enable)
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AutoStartRegPath, true))
+                {
+                    if (key == null) return;
+                    if (enable)
+                    {
+                        key.SetValue("KahoiiKDesign", $"\"{Application.ExecutablePath}\" --minimized");
+                        SetInfo("Đã bật tự khởi động cùng Windows (ẩn dưới khay hệ thống).");
+                    }
+                    else
+                    {
+                        key.DeleteValue("KahoiiKDesign", false);
+                        SetInfo("Đã tắt tự khởi động cùng Windows.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SetError($"Không thể cập nhật khởi động cùng Windows: {ex.Message}");
+            }
+        }
+
+        private void SwitchProfile(int newIdx)
+        {
+            if (isLoadingSettings || newIdx < 0 || newIdx > 3 || newIdx == activeProfileIndex) return;
+            SaveSettings();
+            activeProfileIndex = newIdx;
+            try
+            {
+                Directory.CreateDirectory(AppDataDir);
+                File.WriteAllText(Path.Combine(AppDataDir, "active_profile.txt"), activeProfileIndex.ToString());
+            }
+            catch { }
+
+            string path = GetProfilePath(activeProfileIndex);
+            if (File.Exists(path))
+            {
+                LoadPresetFromFile(path);
+                SetInfo($"Đã chuyển sang {cbProfile.SelectedItem}.");
+            }
+            else
+            {
+                SavePresetToFile(path);
+                SetInfo($"Đã tạo {cbProfile.SelectedItem} từ cấu hình hiện tại.");
+            }
+        }
+
+        private void ExportPreset()
+        {
+            using (var dlg = new SaveFileDialog
+            {
+                Title = "Xuất Preset Kahoii K Design",
+                Filter = "Kahoii Preset (*.ini)|*.ini|All files (*.*)|*.*",
+                FileName = $"KahoiiPreset_{DateTime.Now:yyyyMMdd}.ini"
+            })
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    SavePresetToFile(dlg.FileName);
+                    SetInfo($"Đã xuất preset: {Path.GetFileName(dlg.FileName)}");
+                }
+            }
+        }
+
+        private void ImportPreset()
+        {
+            using (var dlg = new OpenFileDialog
+            {
+                Title = "Nhập Preset Kahoii K Design",
+                Filter = "Kahoii Preset (*.ini)|*.ini|All files (*.*)|*.*"
+            })
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    LoadPresetFromFile(dlg.FileName);
+                    SaveSettings();
+                    SetInfo($"Đã nhập preset: {Path.GetFileName(dlg.FileName)}");
+                }
+            }
+        }
+
+        private void SaveSettings() => SavePresetToFile(GetProfilePath(activeProfileIndex));
+
+        private void SavePresetToFile(string filePath)
         {
             if (isLoadingSettings) return;
             try
             {
-                string dir = Path.GetDirectoryName(SettingsFilePath);
+                string dir = Path.GetDirectoryName(filePath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
                 var lines = new List<string>
@@ -1869,6 +2113,7 @@ namespace AulaRgbApp
                     $"Speed={(slSpeed != null ? slSpeed.Value : 5)}",
                     $"AnimIndex={(cbRustAnim != null ? cbRustAnim.SelectedIndex : 0)}",
                     $"WaveDirIndex={(cbWaveDir != null ? cbWaveDir.SelectedIndex : 0)}",
+                    $"LaserModeIndex={(cbLaserMode != null ? cbLaserMode.SelectedIndex : 2)}",
                     $"AudioStyleIndex={(cbAudioStyle != null ? cbAudioStyle.SelectedIndex : 0)}",
                     $"AudioFocusIndex={(cbAudioFocus != null ? cbAudioFocus.SelectedIndex : 0)}",
                     $"GradDirIndex={(cbGradDir != null ? cbGradDir.SelectedIndex : 0)}",
@@ -1889,20 +2134,65 @@ namespace AulaRgbApp
                     lines.Add($"LayerColors{l}={string.Join(",", row)}");
                 }
 
-                File.WriteAllLines(SettingsFilePath, lines);
+                File.WriteAllLines(filePath, lines);
             }
             catch { }
         }
 
-        private void LoadSettings()
+        private void LoadSettings(bool startMinimized = false)
         {
-            if (!File.Exists(SettingsFilePath)) return;
+            try
+            {
+                string profFile = Path.Combine(AppDataDir, "active_profile.txt");
+                if (File.Exists(profFile) && int.TryParse(File.ReadAllText(profFile).Trim(), out int idx))
+                    activeProfileIndex = Math.Max(0, Math.Min(3, idx));
+            }
+            catch { }
+
+            if (cbProfile != null)
+            {
+                isLoadingSettings = true;
+                cbProfile.SelectedIndex = activeProfileIndex;
+                isLoadingSettings = false;
+            }
+            LoadPresetFromFile(GetProfilePath(activeProfileIndex), applyNow: startMinimized);
+
+            if (!startMinimized && RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
+            {
+                if (RustBridge.aula_play_welcome_smiley() == 0)
+                {
+                    SetInfo("Chào bạn! (^ ◡ ^)");
+                    welcomeTimer?.Stop();
+                    welcomeTimer?.Dispose();
+                    welcomeTimer = new Timer { Interval = 2650 };
+                    welcomeTimer.Tick += (s, e) =>
+                    {
+                        welcomeTimer.Stop();
+                        ApplyActiveRunMode();
+                    };
+                    welcomeTimer.Start();
+                }
+            }
+        }
+
+        private void ApplyActiveRunMode()
+        {
+            if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
+            if (activeRunMode == "static") ApplyStaticColorNow();
+            else if (activeRunMode == "effect") StartCurrentAnimation();
+            else if (activeRunMode == "perkey") SendPerKeyColors();
+            else RustBridge.aula_stop_animation();
+        }
+
+        private void LoadPresetFromFile(string filePath, bool applyNow = true)
+        {
+            if (!File.Exists(filePath)) return;
             isLoadingSettings = true;
             bool useMock = false;
             try
             {
                 var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string raw in File.ReadAllLines(SettingsFilePath))
+                foreach (string raw in File.ReadAllLines(filePath))
                 {
                     int eq = raw.IndexOf('=');
                     if (eq > 0) map[raw.Substring(0, eq).Trim()] = raw.Substring(eq + 1).Trim();
@@ -1923,6 +2213,7 @@ namespace AulaRgbApp
                 if (slBrightness != null) slBrightness.Value = GetInt("Brightness", 85, 0, 100);
                 if (slSpeed != null) slSpeed.Value = GetInt("Speed", 5, 1, 10);
                 if (cbWaveDir != null) cbWaveDir.SelectedIndex = GetInt("WaveDirIndex", 0, 0, 3);
+                if (cbLaserMode != null) cbLaserMode.SelectedIndex = GetInt("LaserModeIndex", 2, 0, 2);
                 if (cbAudioStyle != null) cbAudioStyle.SelectedIndex = GetInt("AudioStyleIndex", 0, 0, 3);
                 if (cbAudioFocus != null)
                 {
@@ -1932,7 +2223,7 @@ namespace AulaRgbApp
                 if (cbGradDir != null) cbGradDir.SelectedIndex = GetInt("GradDirIndex", 0, 0, 3);
                 if (slAudioSens != null) slAudioSens.Value = GetInt("AudioSens", 70, 1, 100);
                 if (slAudioBri != null) slAudioBri.Value = GetInt("AudioBri", 100, 0, 100);
-                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, 12);
+                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, 24);
                 if (chkColorSync != null) chkColorSync.Checked = GetInt("ColorSync", 0, 0, 1) == 1;
 
                 SetColorMode(cm, applyLive: false);
@@ -1990,12 +2281,7 @@ namespace AulaRgbApp
                 UpdateConnectionStatus();
             }
 
-            if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
-            {
-                if (activeRunMode == "static") ApplyStaticColorNow();
-                else if (activeRunMode == "effect") StartCurrentAnimation();
-                else if (activeRunMode == "perkey") SendPerKeyColors();
-            }
+            if (applyNow) ApplyActiveRunMode();
         }
 
         private void SetRgbSliders(Color c, bool applyLive = true)
@@ -2077,6 +2363,98 @@ namespace AulaRgbApp
                     lblStatus.Text = "● Chưa kết nối";
                     lblStatus.ForeColor = Color.FromArgb(245, 160, 70);
                     break;
+            }
+        }
+
+        private static string ExtractJsonString(string json, string key)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(
+                json, $"\"{key}\"\\s*:\\s*\"([^\"]+)\"");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        private async Task CheckForUpdatesAsync()
+        {
+            try
+            {
+                await Task.Delay(2500);
+                if (IsDisposed) return;
+
+                string json = await Task.Run(() =>
+                {
+                    System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+                    using (var wc = new System.Net.WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "KahoiiKDesign-Updater");
+                        wc.Encoding = System.Text.Encoding.UTF8;
+                        return wc.DownloadString("https://api.github.com/repos/Iiwa-San/KahoiiKDesign/releases/latest");
+                    }
+                });
+
+                string tag = ExtractJsonString(json, "tag_name");
+                string htmlUrl = ExtractJsonString(json, "html_url") ?? "https://github.com/Iiwa-San/KahoiiKDesign/releases";
+                if (string.IsNullOrWhiteSpace(tag)) return;
+
+                var vCur = Assembly.GetExecutingAssembly().GetName().Version;
+                var curNorm = new Version(vCur.Major, vCur.Minor, Math.Max(0, vCur.Build));
+                if (!Version.TryParse(tag.TrimStart('v', 'V'), out Version latestVer)) return;
+                var latNorm = new Version(latestVer.Major, latestVer.Minor, Math.Max(0, latestVer.Build));
+                if (latNorm <= curNorm) return;
+
+                var dlMatch = System.Text.RegularExpressions.Regex.Match(
+                    json, "\"browser_download_url\"\\s*:\\s*\"([^\"]*KahoiiKDesign\\.exe)\"");
+                string exeUrl = dlMatch.Success ? dlMatch.Groups[1].Value : null;
+
+                if (IsDisposed) return;
+                var ans = MessageBox.Show(
+                    this,
+                    $"Đã có phiên bản mới {tag} (hiện tại v{curNorm}).\nBạn có muốn tải và tự cập nhật ngay không?",
+                    $"{AppBrandName} — Cập nhật mới",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+                if (ans != DialogResult.Yes) return;
+
+                if (string.IsNullOrEmpty(exeUrl))
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                    return;
+                }
+
+                await DownloadAndApplyUpdateAsync(exeUrl, htmlUrl, tag);
+            }
+            catch { }
+        }
+
+        private async Task DownloadAndApplyUpdateAsync(string exeUrl, string fallbackUrl, string tag)
+        {
+            try
+            {
+                SetInfo($"Đang tải bản cập nhật {tag}...");
+                string curExe = Application.ExecutablePath;
+                string newExe = curExe + ".new";
+
+                await Task.Run(() =>
+                {
+                    System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+                    using (var wc = new System.Net.WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "KahoiiKDesign-Updater");
+                        wc.DownloadFile(exeUrl, newExe);
+                    }
+                });
+
+                string cmd = $"/c ping -n 2 127.0.0.1 >nul & move /y \"{newExe}\" \"{curExe}\" & start \"\" \"{curExe}\"";
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", cmd)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                });
+                Close();
+            }
+            catch
+            {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(fallbackUrl) { UseShellExecute = true }); }
+                catch { }
             }
         }
 
@@ -2238,7 +2616,7 @@ namespace AulaRgbApp
             protected override void OnPaint(PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                e.Graphics.Clear(Parent != null ? Parent.BackColor : BgPanel);
+                e.Graphics.Clear(GetOpaqueParentColor(this));
                 var rect = new Rectangle(0, 0, Width - 1, Height - 1);
                 using (var path = RoundedRect(rect, CornerRadius))
                 using (var bg = new SolidBrush(BackColor))
@@ -2248,6 +2626,13 @@ namespace AulaRgbApp
                     e.Graphics.DrawPath(pen, path);
                 }
             }
+        }
+
+        private static Color GetOpaqueParentColor(Control c)
+        {
+            Control p = c?.Parent;
+            while (p != null && p.BackColor.A < 255) p = p.Parent;
+            return p != null ? p.BackColor : BgPanel;
         }
 
         private sealed class ModernButton : Button
@@ -2275,7 +2660,7 @@ namespace AulaRgbApp
             protected override void OnPaint(PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                e.Graphics.Clear(Parent?.BackColor ?? BgPanel);
+                e.Graphics.Clear(GetOpaqueParentColor(this));
 
                 Color fill = hovered
                     ? Color.FromArgb(Math.Min(255, baseColor.R + 18), Math.Min(255, baseColor.G + 18), Math.Min(255, baseColor.B + 18))
@@ -2456,7 +2841,7 @@ namespace AulaRgbApp
             private readonly List<string> items = new List<string>();
             private int selectedIndex = -1;
             private bool hovered;
-            private ContextMenuStrip activeMenu;
+            private ToolStripDropDown activeMenu;
 
             public event EventHandler SelectedIndexChanged;
 
@@ -2495,44 +2880,179 @@ namespace AulaRgbApp
             protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
             protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
 
+            private sealed class DarkScrollList : Control
+            {
+                private readonly List<string> rows;
+                private readonly int itemH;
+                private readonly int maxVis;
+                private int selIdx;
+                private int hoverIdx = -1;
+                private int topIdx;
+                private bool draggingBar;
+                private int dragStartY;
+                private int dragStartTop;
+                public Action<int> OnPick;
+
+                public DarkScrollList(List<string> rows, int selectedIndex, int itemH, int maxVis, int width, Font font)
+                {
+                    this.rows = rows;
+                    selIdx = selectedIndex;
+                    this.itemH = itemH;
+                    this.maxVis = maxVis;
+                    Font = font;
+                    int vis = Math.Min(rows.Count, maxVis);
+                    Size = new Size(width, vis * itemH + 8);
+                    if (selIdx >= 0) topIdx = Math.Max(0, Math.Min(rows.Count - vis, selIdx - vis / 2));
+                    SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+                    Cursor = Cursors.Hand;
+                }
+
+                private int MaxTop => Math.Max(0, rows.Count - Math.Min(rows.Count, maxVis));
+
+                protected override void OnMouseWheel(MouseEventArgs e)
+                {
+                    base.OnMouseWheel(e);
+                    if (MaxTop <= 0) return;
+                    topIdx = Math.Max(0, Math.Min(MaxTop, topIdx + (e.Delta > 0 ? -2 : 2)));
+                    Invalidate();
+                }
+
+                protected override void OnMouseDown(MouseEventArgs e)
+                {
+                    base.OnMouseDown(e);
+                    if (MaxTop > 0 && e.X >= Width - 16)
+                    {
+                        draggingBar = true;
+                        dragStartY = e.Y;
+                        dragStartTop = topIdx;
+                        Capture = true;
+                        return;
+                    }
+                    int idx = topIdx + (e.Y - 4) / itemH;
+                    if (idx >= 0 && idx < rows.Count) OnPick?.Invoke(idx);
+                }
+
+                protected override void OnMouseMove(MouseEventArgs e)
+                {
+                    base.OnMouseMove(e);
+                    if (draggingBar && MaxTop > 0)
+                    {
+                        int trackH = Math.Max(1, Height - 16);
+                        int deltaTop = (int)Math.Round((e.Y - dragStartY) * (double)MaxTop / trackH);
+                        topIdx = Math.Max(0, Math.Min(MaxTop, dragStartTop + deltaTop));
+                        Invalidate();
+                        return;
+                    }
+                    int idx = (e.X < Width - (MaxTop > 0 ? 14 : 0)) ? topIdx + (e.Y - 4) / itemH : -1;
+                    if (idx < 0 || idx >= rows.Count) idx = -1;
+                    if (idx != hoverIdx) { hoverIdx = idx; Invalidate(); }
+                }
+
+                protected override void OnMouseUp(MouseEventArgs e)
+                {
+                    base.OnMouseUp(e);
+                    draggingBar = false;
+                    Capture = false;
+                }
+
+                protected override void OnMouseLeave(EventArgs e)
+                {
+                    base.OnMouseLeave(e);
+                    hoverIdx = -1;
+                    Invalidate();
+                }
+
+                protected override void OnPaint(PaintEventArgs e)
+                {
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    e.Graphics.Clear(BgCard);
+                    int vis = Math.Min(rows.Count, maxVis);
+                    int rightPad = MaxTop > 0 ? 16 : 6;
+
+                    for (int v = 0; v < vis; v++)
+                    {
+                        int i = topIdx + v;
+                        if (i >= rows.Count) break;
+                        var rowRect = new Rectangle(5, 4 + v * itemH + 1, Width - 5 - rightPad, itemH - 2);
+                        bool isSel = i == selIdx;
+                        bool isHov = i == hoverIdx;
+
+                        if (isHov || isSel)
+                        {
+                            Color pill = isHov ? Color.FromArgb(52, 62, 86) : Color.FromArgb(40, 48, 68);
+                            using (var p = RoundedRect(rowRect, 6))
+                            using (var br = new SolidBrush(pill))
+                                e.Graphics.FillPath(br, p);
+                        }
+                        if (isSel)
+                        {
+                            using (var acc = new SolidBrush(Accent))
+                                e.Graphics.FillRectangle(acc, rowRect.X + 3, rowRect.Y + 6, 3, rowRect.Height - 12);
+                        }
+
+                        var txtRect = new Rectangle(rowRect.X + 12, rowRect.Y, rowRect.Width - 16, rowRect.Height);
+                        TextRenderer.DrawText(e.Graphics, rows[i], Font, txtRect, isSel ? Color.White : TextPrimary,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+
+                    if (MaxTop > 0)
+                    {
+                        int trackH = Height - 12;
+                        int thumbH = Math.Max(26, trackH * vis / rows.Count);
+                        int thumbY = 6 + (int)((trackH - thumbH) * (topIdx / (double)MaxTop));
+                        var thumbRect = new Rectangle(Width - 10, thumbY, 5, thumbH);
+                        using (var p = RoundedRect(thumbRect, 3))
+                        using (var br = new SolidBrush(Color.FromArgb(95, 108, 138)))
+                            e.Graphics.FillPath(br, p);
+                    }
+                }
+            }
+
             protected override void OnClick(EventArgs e)
             {
                 base.OnClick(e);
+                if (items.Count == 0) return;
                 activeMenu?.Dispose();
-                var menu = new ContextMenuStrip
+
+                int dropW = Math.Max(190, Width);
+                var drop = new ToolStripDropDown
                 {
-                    Renderer = new DarkMenuRenderer(),
-                    ShowImageMargin = false,
-                    Font = Font,
-                    BackColor = BgCard,
-                    ForeColor = TextPrimary
+                    Padding = new Padding(1),
+                    Margin = Padding.Empty,
+                    BackColor = BorderSubtle,
+                    AutoSize = true
                 };
-                for (int i = 0; i < items.Count; i++)
+
+                var list = new DarkScrollList(items, selectedIndex, 30, 10, dropW, Font);
+                list.OnPick = idx =>
                 {
-                    int idx = i;
-                    var mi = new ToolStripMenuItem(items[i])
-                    {
-                        BackColor = (i == selectedIndex) ? Color.FromArgb(46, 54, 74) : BgCard,
-                        ForeColor = TextPrimary,
-                        AutoSize = false,
-                        Size = new Size(Math.Max(180, Width - 2), 30)
-                    };
-                    mi.Click += (s, args) => SelectedIndex = idx;
-                    menu.Items.Add(mi);
-                }
-                activeMenu = menu;
-                menu.Closed += (s, args) =>
+                    SelectedIndex = idx;
+                    drop.Close();
+                };
+
+                var host = new ToolStripControlHost(list)
+                {
+                    Margin = Padding.Empty,
+                    Padding = Padding.Empty,
+                    AutoSize = false,
+                    Size = list.Size
+                };
+                drop.Items.Add(host);
+
+                activeMenu = drop;
+                drop.Closed += (s, args) =>
                 {
                     if (IsHandleCreated && !IsDisposed)
                     {
                         BeginInvoke((Action)(() =>
                         {
-                            if (ReferenceEquals(activeMenu, menu)) activeMenu = null;
-                            menu.Dispose();
+                            if (ReferenceEquals(activeMenu, drop)) activeMenu = null;
+                            drop.Dispose();
                         }));
                     }
                 };
-                menu.Show(this, new Point(0, Height + 2));
+                drop.Show(this, new Point(0, Height + 2));
+                list.Focus();
             }
 
             protected override void Dispose(bool disposing)
