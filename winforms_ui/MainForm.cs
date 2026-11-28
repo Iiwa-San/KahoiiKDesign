@@ -84,7 +84,10 @@ namespace AulaRgbApp
 
         // Audio + YouTube Thumbnail Gradient Sync
         private ModernDropdown cbAudioStyle;
+        private ModernDropdown cbAudioFocus;
         private ModernDropdown cbGradDir;
+        private Label lblWaveDir;
+        private Label lblGradDir;
         private ModernSlider slAudioSens, slAudioBri;
         private Label lblAudioSensVal, lblAudioBriVal;
         private AudioMeterControl audioMeter;
@@ -97,6 +100,8 @@ namespace AulaRgbApp
 
         private const string AppBrandName = "Kahoii K Design";
         private Timer hotPlugTimer;
+        private Timer animDebounceTimer;
+        private DateTime lastButtonActionUtc = DateTime.MinValue;
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
         private bool shownTrayTip;
@@ -166,11 +171,56 @@ namespace AulaRgbApp
                 var mode = (ConnectionMode)RustBridge.aula_get_connection_mode();
                 if (mode == ConnectionMode.Disconnected)
                 {
+                    UpdateConnectionStatus();
+                    string prevErr = RustBridge.GetLastError();
+                    if (!string.IsNullOrEmpty(prevErr)) SetError(prevErr);
+
                     int res = RustBridge.aula_connect();
-                    if (res > 0) UpdateConnectionStatus();
+                    if (res > 0)
+                    {
+                        UpdateConnectionStatus();
+                        if (res == (int)ConnectionMode.Wired || res == (int)ConnectionMode.Wireless24G)
+                        {
+                            if (activeRunMode == "static") ApplyStaticColorNow();
+                            else if (activeRunMode == "effect") StartCurrentAnimation();
+                            else if (activeRunMode == "perkey") SendPerKeyColors();
+                        }
+                    }
+                }
+                else if ((mode == ConnectionMode.Wired || mode == ConnectionMode.Wireless24G) && isPlaying)
+                {
+                    string proc = RustBridge.CheckVendorConflict();
+                    if (!string.IsNullOrEmpty(proc))
+                    {
+                        RustBridge.aula_stop_animation();
+                        SetPlayingState(false);
+                        SetError($"Đã tự dừng hiệu ứng do phát hiện app hãng ({proc}) đang chạy!");
+                    }
                 }
             };
             hotPlugTimer.Start();
+
+            animDebounceTimer = new Timer { Interval = 75 };
+            animDebounceTimer.Tick += (s, e) =>
+            {
+                animDebounceTimer.Stop();
+                if (isPlaying) StartCurrentAnimation();
+            };
+        }
+
+        private bool CanTriggerAction(int cooldownMs = 220)
+        {
+            var now = DateTime.UtcNow;
+            if ((now - lastButtonActionUtc).TotalMilliseconds < cooldownMs) return false;
+            lastButtonActionUtc = now;
+            return true;
+        }
+
+        private void ScheduleAnimationRestart()
+        {
+            if (animDebounceTimer == null) return;
+            animDebounceTimer.Stop();
+            animDebounceTimer.Start();
         }
 
         private void InitializeTray()
@@ -250,6 +300,8 @@ namespace AulaRgbApp
         {
             hotPlugTimer?.Stop();
             hotPlugTimer?.Dispose();
+            animDebounceTimer?.Stop();
+            animDebounceTimer?.Dispose();
             previewTimer?.Stop();
             previewTimer?.Dispose();
             mediaPollTimer?.Stop();
@@ -320,12 +372,13 @@ namespace AulaRgbApp
 
             btnConnect = MakeButton("Kết nối", Accent, 94, 34);
             btnConnect.Margin = new Padding(0, 0, 8, 0);
-            btnConnect.Click += (s, e) => TryConnect();
+            btnConnect.Click += (s, e) => { if (CanTriggerAction(350)) TryConnect(); };
 
             btnMock = MakeButton("Giả Lập (Mock)", Color.FromArgb(115, 85, 210), 124, 34);
             btnMock.Margin = new Padding(0, 0, 8, 0);
             btnMock.Click += (s, e) =>
             {
+                if (!CanTriggerAction(300)) return;
                 SetPlayingState(false);
                 RustBridge.aula_connect_virtual();
                 UpdateConnectionStatus();
@@ -701,13 +754,14 @@ namespace AulaRgbApp
                 BackColor = BgPanel
             };
 
-            pnlRightNormalAnim.Controls.Add(new Label
+            lblWaveDir = new Label
             {
                 Text = "Hướng chạy LED:",
                 Location = new Point(20, 12),
                 AutoSize = true,
                 ForeColor = TextMuted
-            });
+            };
+            pnlRightNormalAnim.Controls.Add(lblWaveDir);
             cbWaveDir = new ModernDropdown
             {
                 Location = new Point(148, 6),
@@ -738,14 +792,14 @@ namespace AulaRgbApp
             slSpeed.ValueChanged += (s, e) =>
             {
                 lblSpdVal.Text = slSpeed.Value.ToString();
-                if (isPlaying && !IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+                if (isPlaying && !IsSpectrumEqualizerSelected()) ScheduleAnimationRestart();
             };
 
             // Audio Sync / Spectrum Equalizer Sub-panel (only visible when Spectrum Equalizer is selected)
             pnlRightAudioEq = new Panel
             {
-                Location = new Point(2, 154),
-                Size = new Size(466, 246),
+                Location = new Point(2, 120),
+                Size = new Size(466, 280),
                 BackColor = BgPanel,
                 Visible = false
             };
@@ -759,8 +813,8 @@ namespace AulaRgbApp
             });
             cbAudioStyle = new ModernDropdown
             {
-                Location = new Point(148, 2),
-                Size = new Size(296, 30)
+                Location = new Point(156, 2),
+                Size = new Size(288, 30)
             };
             cbAudioStyle.SetItems(new[]
             {
@@ -772,20 +826,48 @@ namespace AulaRgbApp
             cbAudioStyle.SelectedIndex = 0;
             cbAudioStyle.SelectedIndexChanged += (s, e) =>
             {
+                UpdateDirectionVisibility();
                 if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
             };
 
             pnlRightAudioEq.Controls.Add(new Label
             {
-                Text = "Hướng màu Gradient:",
+                Text = "Nhạy theo dải:",
                 Location = new Point(20, 44),
                 AutoSize = true,
                 ForeColor = TextMuted
             });
+            cbAudioFocus = new ModernDropdown
+            {
+                Location = new Point(156, 38),
+                Size = new Size(288, 30)
+            };
+            cbAudioFocus.SetItems(new[]
+            {
+                "Cân bằng (Full)",
+                "Bass / Trống (20–250Hz)",
+                "Vocal / Giọng hát (300–3kHz)",
+                "Treble / Hi-hat (3k–8kHz)"
+            });
+            cbAudioFocus.SelectedIndex = 0;
+            cbAudioFocus.SelectedIndexChanged += (s, e) =>
+            {
+                RustBridge.aula_set_audio_focus((byte)Math.Max(0, cbAudioFocus.SelectedIndex));
+                SaveSettings();
+            };
+
+            lblGradDir = new Label
+            {
+                Text = "Hướng màu:",
+                Location = new Point(20, 80),
+                AutoSize = true,
+                ForeColor = TextMuted
+            };
+            pnlRightAudioEq.Controls.Add(lblGradDir);
             cbGradDir = new ModernDropdown
             {
-                Location = new Point(148, 38),
-                Size = new Size(296, 30)
+                Location = new Point(156, 74),
+                Size = new Size(288, 30)
             };
             cbGradDir.SetItems(new[]
             {
@@ -800,44 +882,47 @@ namespace AulaRgbApp
                 if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
             };
 
-            (slAudioSens, lblAudioSensVal) = AddSliderRow(pnlRightAudioEq, "Độ nhạy Beat (1 - 10)", 76, 1, 10, 5, Accent);
+            (slAudioSens, lblAudioSensVal) = AddSliderRow(pnlRightAudioEq, "Độ nhạy Beat (1 - 10)", 112, 1, 10, 5, Accent);
             slAudioSens.ValueChanged += (s, e) =>
             {
                 lblAudioSensVal.Text = slAudioSens.Value.ToString();
-                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+                if (isPlaying && IsSpectrumEqualizerSelected()) ScheduleAnimationRestart();
             };
 
-            (slAudioBri, lblAudioBriVal) = AddSliderRow(pnlRightAudioEq, "Độ sáng (%)", 132, 0, 100, 90, Accent);
+            (slAudioBri, lblAudioBriVal) = AddSliderRow(pnlRightAudioEq, "Độ sáng (%)", 166, 0, 100, 90, Accent);
             slAudioBri.ValueChanged += (s, e) =>
             {
                 lblAudioBriVal.Text = slAudioBri.Value + "%";
-                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+                if (isPlaying && IsSpectrumEqualizerSelected()) ScheduleAnimationRestart();
             };
 
-            pnlRightAudioEq.Controls.Add(MakeMutedLabel("Mức âm thanh (Live Audio Level):", new Point(20, 192)));
+            pnlRightAudioEq.Controls.Add(MakeMutedLabel("Mức âm thanh (Live Audio Level):", new Point(20, 222)));
             audioMeter = new AudioMeterControl
             {
-                Location = new Point(20, 214),
+                Location = new Point(20, 244),
                 Size = new Size(424, 20),
                 Color1 = solidColor1,
                 Color2 = solidColor2
             };
 
-            pnlRightAudioEq.Controls.AddRange(new Control[] { cbAudioStyle, cbGradDir, audioMeter });
+            pnlRightAudioEq.Controls.AddRange(new Control[] { cbAudioStyle, cbAudioFocus, cbGradDir, audioMeter });
 
             cbRustAnim.SelectedIndexChanged += (s, e) =>
             {
                 bool eqMode = IsSpectrumEqualizerSelected();
                 pnlRightNormalAnim.Visible = !eqMode;
                 pnlRightAudioEq.Visible = eqMode;
+                UpdateDirectionVisibility();
                 if (isPlaying) StartCurrentAnimation();
             };
+            UpdateDirectionVisibility();
 
             btnPlayPause = MakeButton("▶  Áp dụng / Chạy ngay", AccentGreen, 286, 46);
             btnPlayPause.Location = new Point(22, 412);
             btnPlayPause.Font = new Font("Segoe UI Semibold", 10.2f);
             btnPlayPause.Click += (s, e) =>
             {
+                if (!CanTriggerAction(220)) return;
                 if (isPlaying)
                 {
                     RustBridge.aula_stop_animation();
@@ -967,7 +1052,27 @@ namespace AulaRgbApp
                 audioMeter.Invalidate();
             }
             pnlColorGradBar.Invalidate();
+            UpdateDirectionVisibility();
             if (applyLive) ApplyColorLive();
+        }
+
+        private void UpdateDirectionVisibility()
+        {
+            if (cbRustAnim != null && lblWaveDir != null && cbWaveDir != null)
+            {
+                int idx = cbRustAnim.SelectedIndex;
+                // Only Wave (0), Diagonal Neon Wave (3), Center Pulse (4), and Scanner (7) use direction
+                bool showWaveDir = (idx == 0 || idx == 3 || idx == 4 || idx == 7);
+                lblWaveDir.Visible = showWaveDir;
+                cbWaveDir.Visible = showWaveDir;
+            }
+            if (cbAudioStyle != null && lblGradDir != null && cbGradDir != null)
+            {
+                // Gradient Beat Wave (3) and Single-Color mode (0) do not use gradient direction
+                bool showGradDir = cbAudioStyle.SelectedIndex != 3 && activeColorMode != 0;
+                lblGradDir.Visible = showGradDir;
+                cbGradDir.Visible = showGradDir;
+            }
         }
 
         private void SelectColorStopForEdit(int stop)
@@ -985,7 +1090,7 @@ namespace AulaRgbApp
             if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
             if (isPlaying)
             {
-                StartCurrentAnimation();
+                ScheduleAnimationRestart();
             }
             else if (!IsSpectrumEqualizerSelected())
             {
@@ -1220,13 +1325,15 @@ namespace AulaRgbApp
             syncingLayerUi = false;
         }
 
+        private static bool IsKeyLit(Color c) => c.R != 0 || c.G != 0 || c.B != 0;
+
         private void RefreshLayerKeyVisuals()
         {
             foreach (var kb in keyButtons)
             {
                 int idx = kb.LedIndex;
                 Color curCol = layerColors[activeLayer, idx];
-                if (curCol != Color.Black)
+                if (IsKeyLit(curCol))
                 {
                     kb.KeyColor = curCol;
                     kb.LayerBadge = $"L{activeLayer + 1}";
@@ -1238,7 +1345,7 @@ namespace AulaRgbApp
                     int owner = -1;
                     for (int l = 0; l < LayerCount; l++)
                     {
-                        if (layerColors[l, idx] != Color.Black) { owner = l; break; }
+                        if (IsKeyLit(layerColors[l, idx])) { owner = l; break; }
                     }
                     if (owner >= 0)
                     {
@@ -1735,7 +1842,10 @@ namespace AulaRgbApp
         {
             if (string.IsNullOrWhiteSpace(hex) || hex.Length != 6) return fallback;
             if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out int rgb))
-                return Color.FromArgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            {
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                return (r == 0 && g == 0 && b == 0) ? Color.Black : Color.FromArgb(r, g, b);
+            }
             return fallback;
         }
 
@@ -1760,6 +1870,7 @@ namespace AulaRgbApp
                     $"AnimIndex={(cbRustAnim != null ? cbRustAnim.SelectedIndex : 0)}",
                     $"WaveDirIndex={(cbWaveDir != null ? cbWaveDir.SelectedIndex : 0)}",
                     $"AudioStyleIndex={(cbAudioStyle != null ? cbAudioStyle.SelectedIndex : 0)}",
+                    $"AudioFocusIndex={(cbAudioFocus != null ? cbAudioFocus.SelectedIndex : 0)}",
                     $"GradDirIndex={(cbGradDir != null ? cbGradDir.SelectedIndex : 0)}",
                     $"AudioSens={(slAudioSens != null ? slAudioSens.Value : 70)}",
                     $"AudioBri={(slAudioBri != null ? slAudioBri.Value : 100)}",
@@ -1813,6 +1924,11 @@ namespace AulaRgbApp
                 if (slSpeed != null) slSpeed.Value = GetInt("Speed", 5, 1, 10);
                 if (cbWaveDir != null) cbWaveDir.SelectedIndex = GetInt("WaveDirIndex", 0, 0, 3);
                 if (cbAudioStyle != null) cbAudioStyle.SelectedIndex = GetInt("AudioStyleIndex", 0, 0, 3);
+                if (cbAudioFocus != null)
+                {
+                    cbAudioFocus.SelectedIndex = GetInt("AudioFocusIndex", 0, 0, 3);
+                    RustBridge.aula_set_audio_focus((byte)cbAudioFocus.SelectedIndex);
+                }
                 if (cbGradDir != null) cbGradDir.SelectedIndex = GetInt("GradDirIndex", 0, 0, 3);
                 if (slAudioSens != null) slAudioSens.Value = GetInt("AudioSens", 70, 1, 100);
                 if (slAudioBri != null) slAudioBri.Value = GetInt("AudioBri", 100, 0, 100);
@@ -1970,7 +2086,12 @@ namespace AulaRgbApp
             else
             {
                 string err = RustBridge.GetLastError();
-                SetError(string.IsNullOrEmpty(err) ? "Thao tác thất bại." : err);
+                string msg = string.IsNullOrEmpty(err) ? "Thao tác thất bại." : err;
+                SetError(msg);
+                if (code == -2)
+                {
+                    MessageBox.Show(this, msg, $"{AppBrandName} — Cảnh báo xung đột", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
             }
         }
 
@@ -2112,9 +2233,12 @@ namespace AulaRgbApp
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
             }
 
+            protected override void OnPaintBackground(PaintEventArgs e) { }
+
             protected override void OnPaint(PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(Parent != null ? Parent.BackColor : BgPanel);
                 var rect = new Rectangle(0, 0, Width - 1, Height - 1);
                 using (var path = RoundedRect(rect, CornerRadius))
                 using (var bg = new SolidBrush(BackColor))

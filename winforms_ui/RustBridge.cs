@@ -45,6 +45,9 @@ namespace AulaRgbApp
         private static extern int aula_get_last_error(byte[] buf, int bufLen);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int aula_check_vendor_conflict(byte[] buf, int bufLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         private static extern int aula_get_device_name(byte[] buf, int bufLen);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -93,6 +96,9 @@ namespace AulaRgbApp
         public static extern float aula_get_audio_level();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_set_audio_focus(byte focus);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_start_audio_gradient(
             byte style, byte gradDir, byte colorMode, byte sensitivity, byte brightness,
             byte r1, byte g1, byte b1,
@@ -135,6 +141,16 @@ namespace AulaRgbApp
             var buf = new byte[1024];
             int len = aula_get_last_error(buf, buf.Length);
             return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
+        }
+
+        public static string CheckVendorConflict()
+        {
+            var buf = new byte[512];
+            int has = aula_check_vendor_conflict(buf, buf.Length);
+            if (has == 0) return null;
+            int nul = Array.IndexOf(buf, (byte)0);
+            int len = nul >= 0 ? nul : buf.Length;
+            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : "Vendor App";
         }
 
         public static string GetDeviceName()

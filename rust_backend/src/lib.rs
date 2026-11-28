@@ -80,7 +80,10 @@ struct AnimState {
 static DEVICE_STATE: OnceLock<Mutex<DeviceState>> = OnceLock::new();
 static ANIM_STATE: OnceLock<Mutex<AnimState>> = OnceLock::new();
 static SNOW_GRID: OnceLock<Mutex<[[u8; 6]; 16]>> = OnceLock::new();
+static LAST_CONNECT_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
+static LAST_RGB_CMD_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+static AUDIO_FOCUS: AtomicU32 = AtomicU32::new(0);
 static SPECTRUM_BITS: [AtomicU32; 16] = [
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
@@ -373,6 +376,61 @@ fn pseudo_hash(n: u32) -> f32 {
     (x & 0xFFFF) as f32 / 65535.0
 }
 
+fn physical_col_x(col: usize, row: usize) -> f32 {
+    match row {
+        // Row 0: Esc, F1..F4, F5..F8, F9..F12, Del, Knob
+        0 => match col {
+            0 => 0.00,
+            1..=4 => 0.50 + col as f32,
+            5..=8 => 0.75 + col as f32,
+            9..=12 => 1.00 + col as f32,
+            13 => 14.25,
+            _ => 15.50,
+        },
+        // Row 1: `, 1..=, Backspace, Home
+        1 => match col {
+            0..=12 => col as f32,
+            13 => 13.50,
+            _ => 15.50,
+        },
+        // Row 2: Tab, Q..], \, PgUp
+        2 => match col {
+            0 => 0.25,
+            1..=12 => 0.50 + col as f32,
+            13 => 13.75,
+            _ => 15.50,
+        },
+        // Row 3: Caps, A..', Enter, PgDn
+        3 => match col {
+            0 => 0.35,
+            1..=11 => 0.75 + col as f32,
+            12 | 13 => 13.40,
+            _ => 15.50,
+        },
+        // Row 4: LShift, Z../, RShift, Up, End
+        4 => match col {
+            0 => 0.60,
+            1..=10 => 1.25 + col as f32,
+            11 | 12 => 12.90,
+            13 => 14.25,
+            _ => 15.50,
+        },
+        // Row 5: Ctrl, Win, Alt, Space, Alt, Fn, Ctrl, Left, Down, Right
+        _ => match col {
+            0 => 0.10,
+            1 => 1.35,
+            2 => 2.60,
+            3..=8 => 6.25,
+            9 => 10.25,
+            10 => 11.50,
+            11 => 12.75,
+            12 | 13 => 13.75,
+            14 => 14.75,
+            _ => 15.75,
+        },
+    }
+}
+
 fn render_animation_frame_ex(
     anim_id: u8,
     color_mode: u8,
@@ -388,9 +446,11 @@ fn render_animation_frame_ex(
     let bri = (brightness.clamp(0, 100) as f32) / 100.0;
 
     for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
-        let col = (idx / 6) as f32;
-        let row = (idx % 6) as f32;
-        let pos_x = (col / 15.0).clamp(0.0, 1.0);
+        let col_idx = (idx / 6).min(15);
+        let row_idx = idx % 6;
+        let col = physical_col_x(col_idx, row_idx);
+        let row = row_idx as f32;
+        let pos_x = (col / 15.5).clamp(0.0, 1.0);
         let pos_y = (row / 5.0).clamp(0.0, 1.0);
         let axis_pos = match direction {
             1 => 1.0 - pos_x, // Phải -> Trái
@@ -579,18 +639,18 @@ fn render_audio_gradient_frame(
     for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
         let col_idx = (idx / 6).min(15);
         let row_idx = idx % 6;
-        let col = col_idx as f32;
+        let col = physical_col_x(col_idx, row_idx);
         let row_from_bottom = (5 - row_idx) as f32;
 
         let grad_t = match grad_dir {
             // 1: Dưới -> Trên
             1 => (row_from_bottom / 5.0).clamp(0.0, 1.0),
             // 2: Từ giữa tỏa ra
-            2 => ((col - 7.5).abs() / 7.5).clamp(0.0, 1.0),
+            2 => ((col - 7.75).abs() / 7.75).clamp(0.0, 1.0),
             // 3: Chéo (Trái dưới -> Phải trên)
-            3 => (((col / 15.0) + (row_from_bottom / 5.0)) * 0.5).clamp(0.0, 1.0),
+            3 => (((col / 15.5) + (row_from_bottom / 5.0)) * 0.5).clamp(0.0, 1.0),
             // 0: Trái -> Phải
-            _ => (col / 15.0).clamp(0.0, 1.0),
+            _ => (col / 15.5).clamp(0.0, 1.0),
         };
         let grad_col = match color_mode {
             1 => lerp_rgb(c1, c2, grad_t),
@@ -599,30 +659,23 @@ fn render_audio_gradient_frame(
         };
 
         if style == 4 {
-            // 4: 16-Band Spectrum Equalizer (bottom row 5 -> top row 0)
-            let bar_h = bands[col_idx] * 6.0;
-            if row_from_bottom < bar_h {
-                let frac = (bar_h - row_from_bottom).clamp(0.25, 1.0);
-                // Bright peak tip like classic equalizer bars
-                let is_tip = (bar_h - row_from_bottom) < 1.0;
-                let base_col = if is_tip {
-                    lerp_rgb(grad_col, [255, 255, 255], 0.45)
-                } else {
-                    grad_col
-                };
-                let scale = bri * frac;
-                *cell = [
-                    (base_col[0] as f32 * scale) as u8,
-                    (base_col[1] as f32 * scale) as u8,
-                    (base_col[2] as f32 * scale) as u8,
-                ];
+            // 4: 16-Band Spectrum Equalizer — use aligned matrix column so bars are strictly connected bottom-to-top
+            let bar_col = if row_idx == 0 && (9..=13).contains(&col_idx) {
+                col_idx + 1
             } else {
-                *cell = [
-                    (grad_col[0] as f32 * bri * 0.04) as u8,
-                    (grad_col[1] as f32 * bri * 0.04) as u8,
-                    (grad_col[2] as f32 * bri * 0.04) as u8,
-                ];
-            }
+                col_idx
+            };
+            let bar_h = bands[bar_col] * 6.0;
+            let fill = (bar_h - row_from_bottom).clamp(0.0, 1.0);
+            let smooth_fill = fill * fill * (3.0 - 2.0 * fill);
+            let tip_mix = if fill > 0.05 && fill < 0.95 { 0.40 * smooth_fill } else { 0.0 };
+            let base_col = lerp_rgb(grad_col, [255, 255, 255], tip_mix);
+            let scale = bri * (0.04 + 0.96 * smooth_fill);
+            *cell = [
+                (base_col[0] as f32 * scale) as u8,
+                (base_col[1] as f32 * scale) as u8,
+                (base_col[2] as f32 * scale) as u8,
+            ];
             continue;
         }
 
@@ -667,13 +720,19 @@ fn render_audio_gradient_frame(
 
 struct AudioAnalyzer {
     low_pass: f32,
+    mid_pass_lp: f32,
+    sum_sq_full: f32,
+    sum_sq_bass: f32,
+    sum_sq_vocal: f32,
+    sum_sq_treble: f32,
+    chunk_count: usize,
     envelope: f32,
-    agc_peak: f32,
     ring: Vec<f32>,
     hann: Vec<f32>,
     ring_pos: usize,
     bands: [f32; 16],
     coeffs: [f32; 16],
+    band_gains: [f32; 16],
     sens: f32,
 }
 
@@ -681,12 +740,15 @@ impl AudioAnalyzer {
     fn new(sample_rate: f32, sensitivity: u8) -> Self {
         const RING_LEN: usize = 1024;
         let mut coeffs = [0.0f32; 16];
-        let min_f = 55.0f32;
-        let max_f = 10000.0f32;
+        let mut band_gains = [1.0f32; 16];
+        let min_f = 75.0f32;
+        let max_f = 6000.0f32;
         for b in 0..16 {
             let freq = min_f * (max_f / min_f).powf(b as f32 / 15.0);
             let omega = 2.0 * std::f32::consts::PI * freq / sample_rate.max(8000.0);
             coeffs[b] = 2.0 * omega.cos();
+            // Compensate 1/f music spectrum slope so mids & highs on center/right match bass on left
+            band_gains[b] = (freq / 120.0).powf(0.58).max(0.75);
         }
         let mut hann = Vec::with_capacity(RING_LEN);
         for i in 0..RING_LEN {
@@ -695,48 +757,69 @@ impl AudioAnalyzer {
         }
         Self {
             low_pass: 0.0,
+            mid_pass_lp: 0.0,
+            sum_sq_full: 0.0,
+            sum_sq_bass: 0.0,
+            sum_sq_vocal: 0.0,
+            sum_sq_treble: 0.0,
+            chunk_count: 0,
             envelope: 0.0,
-            agc_peak: 0.08,
             ring: vec![0.0f32; RING_LEN],
             hann,
             ring_pos: 0,
             bands: [0.0f32; 16],
             coeffs,
-            sens: 0.55 + (sensitivity.clamp(1, 100) as f32 / 100.0) * 2.10,
+            band_gains,
+            sens: 0.50 + (sensitivity.clamp(1, 10) as f32 / 10.0) * 2.10,
         }
     }
 
     fn process_sample(&mut self, s: f32) {
-        self.low_pass = self.low_pass * 0.85 + s * 0.15;
+        self.low_pass = self.low_pass * 0.94 + s * 0.06;       // ~<250Hz bass
+        self.mid_pass_lp = self.mid_pass_lp * 0.68 + s * 0.32; // ~<2.5kHz
+        let bass = self.low_pass;
+        let vocal = self.mid_pass_lp - self.low_pass;
+        let treble = s - self.mid_pass_lp;
+        let full = bass * 1.2 + s * 0.85;
+
+        self.sum_sq_full += full * full;
+        self.sum_sq_bass += bass * bass;
+        self.sum_sq_vocal += vocal * vocal;
+        self.sum_sq_treble += treble * treble;
+        self.chunk_count += 1;
+
         self.ring[self.ring_pos] = s;
         self.ring_pos = (self.ring_pos + 1) % self.ring.len();
     }
 
-    fn finish_chunk(&mut self, sum_sq: f32, count: usize) {
-        let rms = (sum_sq / (count.max(1) as f32)).sqrt();
+    fn finish_chunk(&mut self) {
+        let count = self.chunk_count.max(1) as f32;
+        let focus = AUDIO_FOCUS.load(Ordering::Relaxed);
+        let rms = match focus {
+            1 => (self.sum_sq_bass / count).sqrt() * 2.1,   // Bass / Drum
+            2 => (self.sum_sq_vocal / count).sqrt() * 2.7,  // Vocal / Mid
+            3 => (self.sum_sq_treble / count).sqrt() * 3.4, // Treble / Hi-hat
+            _ => (self.sum_sq_full / count).sqrt(),         // Balanced Full
+        };
+        self.sum_sq_full = 0.0;
+        self.sum_sq_bass = 0.0;
+        self.sum_sq_vocal = 0.0;
+        self.sum_sq_treble = 0.0;
+        self.chunk_count = 0;
 
-        // Noise gate + Automatic Gain Control (AGC)
-        if rms < 0.0020 {
-            self.envelope *= 0.80;
-            set_audio_level(self.envelope);
-            for b in 0..16 {
-                self.bands[b] *= 0.78;
-            }
+        // Noise gate + direct volume-sensitive scaling (no AGC flattening)
+        if rms < 0.0015 {
+            self.envelope = 0.0;
+            set_audio_level(0.0);
+            self.bands = [0.0f32; 16];
             set_spectrum_bands(&self.bands);
             return;
         }
 
-        if rms > self.agc_peak {
-            self.agc_peak = self.agc_peak * 0.75 + rms * 0.25;
-        } else {
-            self.agc_peak = (self.agc_peak * 0.996 + rms * 0.004).max(0.015);
-        }
-
-        let norm_rms = (rms / self.agc_peak) * self.sens;
-        self.envelope = norm_rms.clamp(0.0, 1.0);
+        self.envelope = (rms * 7.5 * self.sens).clamp(0.0, 1.0);
         set_audio_level(self.envelope);
 
-        // 16-band Hann-windowed Goertzel spectrum in chronological ring order
+        // 16-band Hann-windowed Goertzel spectrum with focus weighting
         let len = self.ring.len();
         let n = len as f32;
         for b in 0..16 {
@@ -751,8 +834,13 @@ impl AudioAnalyzer {
             }
             let mag2 = (q1 * q1 + q2 * q2 - q1 * q2 * coeff).max(0.0);
             let mag = mag2.sqrt() / (n * 0.25);
-            let tilt = 1.0 + (b as f32) * 0.20;
-            self.bands[b] = ((mag / self.agc_peak) * self.sens * 1.45 * tilt).clamp(0.0, 1.0);
+            let focus_mul = match focus {
+                1 => if b <= 4 { 1.60 } else if b <= 6 { 0.85 } else { 0.22 },
+                2 => if (5..=11).contains(&b) { 1.75 } else { 0.25 },
+                3 => if b >= 11 { 1.85 } else if b >= 9 { 0.85 } else { 0.20 },
+                _ => 1.0,
+            };
+            self.bands[b] = (mag * 9.5 * self.sens * self.band_gains[b] * focus_mul).clamp(0.0, 1.0);
         }
         set_spectrum_bands(&self.bands);
     }
@@ -787,16 +875,11 @@ fn spawn_wasapi_loopback(
                         return;
                     }
                     if let Ok(mut guard) = an.lock() {
-                        let mut sum_sq = 0.0f32;
-                        let mut n = 0usize;
                         for frame in data.chunks(channels) {
                             let mono = frame.iter().copied().sum::<f32>() / (frame.len() as f32);
                             guard.process_sample(mono);
-                            let emph = guard.low_pass * 1.8 + mono * 0.4;
-                            sum_sq += emph * emph;
-                            n += 1;
                         }
-                        guard.finish_chunk(sum_sq, n);
+                        guard.finish_chunk();
                     }
                 },
                 err_fn,
@@ -812,17 +895,12 @@ fn spawn_wasapi_loopback(
                         return;
                     }
                     if let Ok(mut guard) = an.lock() {
-                        let mut sum_sq = 0.0f32;
-                        let mut n = 0usize;
                         for frame in data.chunks(channels) {
                             let mono = frame.iter().map(|&s| s as f32 / 32768.0).sum::<f32>()
                                 / (frame.len() as f32);
                             guard.process_sample(mono);
-                            let emph = guard.low_pass * 1.8 + mono * 0.4;
-                            sum_sq += emph * emph;
-                            n += 1;
                         }
-                        guard.finish_chunk(sum_sq, n);
+                        guard.finish_chunk();
                     }
                 },
                 err_fn,
@@ -959,6 +1037,15 @@ pub extern "C" fn aula_shutdown() {
 
 #[no_mangle]
 pub extern "C" fn aula_connect() -> i32 {
+    {
+        let lock = LAST_CONNECT_TIME.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
+        if let Ok(mut last) = lock.lock() {
+            if last.elapsed() < Duration::from_millis(300) {
+                return state().lock().map(|s| s.mode as i32).unwrap_or(0);
+            }
+            *last = Instant::now();
+        }
+    }
     stop_animation_sync();
     let mut st = state().lock().unwrap();
     st.device = None;
@@ -1049,7 +1136,96 @@ pub extern "C" fn aula_get_frame_buffer(out_ptr: *mut u8, key_count: i32) -> i32
     count as i32
 }
 
+const VENDOR_APP_KEYWORDS: &[&str] = &[
+    "aula",
+    "oemdrv",
+    "bykeyboard",
+    "bytech",
+    "sinowealth",
+    "epomaker",
+    "xingmeng",
+    "leobog",
+    "ajazz",
+    "monsgeek",
+    "akko",
+    "rkgaming",
+    "rkkeyboard",
+    "gamingkeyboard",
+];
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+extern "system" {
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+    fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(h_object: isize) -> i32;
+}
+
+fn detect_vendor_app_process() -> Option<String> {
+    const TH32CS_SNAPPROCESS: u32 = 0x00000002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap == 0 {
+        return None;
+    }
+
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+
+    let mut found = None;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let len = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+        let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+        let lower = name.to_ascii_lowercase();
+        if !lower.contains("kahoii") && VENDOR_APP_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+            found = Some(name);
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+
+    unsafe {
+        CloseHandle(snap);
+    }
+    found
+}
+
 fn ensure_rgb_ready() -> Result<ConnectionMode, i32> {
+    {
+        let lock = LAST_RGB_CMD_TIME.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
+        if let Ok(mut last) = lock.lock() {
+            let elapsed = last.elapsed();
+            if elapsed < Duration::from_millis(45) {
+                thread::sleep(Duration::from_millis(45) - elapsed);
+            }
+            *last = Instant::now();
+        }
+    }
     stop_animation_sync();
     let mut st = state().lock().unwrap();
     let mode = st.mode;
@@ -1061,8 +1237,53 @@ fn ensure_rgb_ready() -> Result<ConnectionMode, i32> {
         st.set_error("Chưa kết nối bàn phím.");
         return Err(-1);
     }
+    if mode == ConnectionMode::Wired || mode == ConnectionMode::Wireless24G {
+        if let Some(proc_name) = detect_vendor_app_process() {
+            st.set_error(format!(
+                "Xung đột: App hãng ({proc_name}) đang chạy! Hãy tắt hẳn app hãng (kể cả dưới khay hệ thống) để tránh xung đột LED."
+            ));
+            return Err(-2);
+        }
+    }
     st.last_error.clear();
     Ok(mode)
+}
+
+fn send_hw_frame_or_disconnect(
+    guard: &mut DeviceState,
+    mode: ConnectionMode,
+    frame: &[[u8; 3]; MAX_KEYS],
+    consecutive_errors: &mut u8,
+) -> bool {
+    if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
+        return true;
+    }
+    let Some(dev) = guard.device.as_ref() else {
+        return false;
+    };
+    let res = match mode {
+        ConnectionMode::Wired => wired_send_live_frame(dev, frame),
+        ConnectionMode::Wireless24G => dongle_send_per_key(dev, frame),
+        _ => Ok(()),
+    };
+    match res {
+        Ok(()) => {
+            *consecutive_errors = 0;
+            true
+        }
+        Err(_) => {
+            *consecutive_errors = consecutive_errors.saturating_add(1);
+            if *consecutive_errors >= 5 {
+                guard.device = None;
+                guard.mode = ConnectionMode::Disconnected;
+                guard.device_name = "Chưa kết nối".to_string();
+                guard.set_error("Mất kết nối HID (dây chập chờn) — đang tự kết nối lại...");
+                false
+            } else {
+                true
+            }
+        }
+    }
 }
 
 fn spawn_frame_worker<F>(mode: ConnectionMode, render_fn: F)
@@ -1090,9 +1311,23 @@ where
             _ => Duration::ZERO,
         };
         let mut last_hw_write = Instant::now() - hw_min_gap;
+        let mut last_conflict_check = Instant::now();
         let mut last_tick = Instant::now();
+        let mut consecutive_hw_errors: u8 = 0;
 
         while !thread_stop.load(Ordering::SeqCst) {
+            if (mode == ConnectionMode::Wired || mode == ConnectionMode::Wireless24G)
+                && last_conflict_check.elapsed() >= Duration::from_millis(1500)
+            {
+                last_conflict_check = Instant::now();
+                if let Some(proc_name) = detect_vendor_app_process() {
+                    let mut guard = state().lock().unwrap();
+                    guard.set_error(format!(
+                        "Đã tự dừng do phát hiện app hãng ({proc_name}) đang chạy!"
+                    ));
+                    break;
+                }
+            }
             let tick_start = Instant::now();
             let dt = last_tick.elapsed().as_secs_f32().min(0.1);
             last_tick = tick_start;
@@ -1103,17 +1338,13 @@ where
                 let mut guard = state().lock().unwrap();
                 guard.virtual_frame = frame;
                 if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
-                } else if let Some(dev) = guard.device.as_ref() {
-                    if last_hw_write.elapsed() >= hw_min_gap {
-                        last_hw_write = Instant::now();
-                        let _ = match mode {
-                            ConnectionMode::Wired => wired_send_live_frame(dev, &frame),
-                            ConnectionMode::Wireless24G => dongle_send_per_key(dev, &frame),
-                            _ => Ok(()),
-                        };
-                    }
-                } else {
+                } else if guard.device.is_none() {
                     break;
+                } else if last_hw_write.elapsed() >= hw_min_gap {
+                    last_hw_write = Instant::now();
+                    if !send_hw_frame_or_disconnect(&mut guard, mode, &frame, &mut consecutive_hw_errors) {
+                        break;
+                    }
                 }
             }
 
@@ -1153,6 +1384,17 @@ pub extern "C" fn aula_get_last_error(buf: *mut c_char, buf_len: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn aula_check_vendor_conflict(buf: *mut c_char, buf_len: i32) -> i32 {
+    if let Some(proc_name) = detect_vendor_app_process() {
+        copy_str_to_buf(&proc_name, buf, buf_len);
+        1
+    } else {
+        copy_str_to_buf("", buf, buf_len);
+        0
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn aula_list_hid_devices(buf: *mut c_char, buf_len: i32) -> i32 {
     let mut st = state().lock().unwrap();
     if st.api.is_none() {
@@ -1189,19 +1431,12 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
     let handle = thread::spawn(move || {
         // Refresh gently every 500ms in RAM so the board holds the color without touching flash
         let refresh_interval = Duration::from_millis(500);
+        let mut consecutive_hw_errors: u8 = 0;
         while !thread_stop.load(Ordering::SeqCst) {
             {
                 let mut guard = state().lock().unwrap();
                 guard.virtual_frame = rgb;
-                if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
-                    // Mock / Unsupported fallback: render to virtual_frame only, never touch hardware
-                } else if let Some(dev) = guard.device.as_ref() {
-                    let _ = match mode {
-                        ConnectionMode::Wired => wired_send_live_frame(dev, &rgb),
-                        ConnectionMode::Wireless24G => dongle_send_per_key(dev, &rgb),
-                        _ => Ok(()),
-                    };
-                } else {
+                if !send_hw_frame_or_disconnect(&mut guard, mode, &rgb, &mut consecutive_hw_errors) {
                     break;
                 }
             }
@@ -1221,14 +1456,12 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
 }
 
 fn send_static_frame(rgb: [[u8; 3]; MAX_KEYS]) -> i32 {
-    stop_animation_sync();
-    let mode = {
+    let mode = match ensure_rgb_ready() {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    {
         let mut st = state().lock().unwrap();
-        let mode = st.mode;
-        if mode == ConnectionMode::Disconnected {
-            st.set_error("Chưa kết nối bàn phím.");
-            return -1;
-        }
         st.virtual_frame = rgb;
 
         let res = match mode {
@@ -1249,7 +1482,6 @@ fn send_static_frame(rgb: [[u8; 3]; MAX_KEYS]) -> i32 {
             return -1;
         }
         st.last_error.clear();
-        mode
     };
 
     start_volatile_static_loop(mode, rgb);
@@ -1663,6 +1895,12 @@ pub extern "C" fn aula_get_audio_level() -> f32 {
     get_audio_level()
 }
 
+#[no_mangle]
+pub extern "C" fn aula_set_audio_focus(focus: u8) -> i32 {
+    AUDIO_FOCUS.store(focus as u32, Ordering::Relaxed);
+    0
+}
+
 fn read_smtc_now_playing() -> Result<Option<(String, Vec<u8>)>, String> {
     let mgr_op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .map_err(|e| format!("SMTC RequestAsync failed: {e}"))?;
@@ -1783,20 +2021,23 @@ pub extern "C" fn aula_start_audio_gradient(
             let _keep_alive = &_audio_stream;
             let target_lvl = get_audio_level();
             let alpha_lvl = if target_lvl > smooth_lvl {
-                1.0 - (-dt * 45.0).exp()
+                1.0 - (-dt * 26.0).exp()
             } else {
-                1.0 - (-dt * 11.5).exp()
+                1.0 - (-dt * 8.5).exp()
             };
             smooth_lvl += (target_lvl - smooth_lvl) * alpha_lvl;
 
             let raw_bands = get_spectrum_bands();
             for b in 0..16 {
-                let a = if raw_bands[b] > smooth_bands[b] {
-                    1.0 - (-dt * 45.0).exp()
+                let left = if b > 0 { raw_bands[b - 1] } else { raw_bands[b] };
+                let right = if b < 15 { raw_bands[b + 1] } else { raw_bands[b] };
+                let blended = raw_bands[b] * 0.64 + (left + right) * 0.18;
+                let a = if blended > smooth_bands[b] {
+                    1.0 - (-dt * 26.0).exp()
                 } else {
-                    1.0 - (-dt * 12.0).exp()
+                    1.0 - (-dt * 9.0).exp()
                 };
-                smooth_bands[b] += (raw_bands[b] - smooth_bands[b]) * a;
+                smooth_bands[b] += (blended - smooth_bands[b]) * a;
             }
 
             render_audio_gradient_frame(
