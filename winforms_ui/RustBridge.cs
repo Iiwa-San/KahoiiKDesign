@@ -33,9 +33,6 @@ namespace AulaRgbApp
         public static extern int aula_get_frame_buffer(byte[] outRgb, int keyCount);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int aula_get_last_packet_hex(byte[] buf, int bufLen);
-
-        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void aula_disconnect();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -81,19 +78,9 @@ namespace AulaRgbApp
         public static extern int aula_set_per_key_colors(byte[] rgbData, int keyCount);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int aula_start_custom_scroll(byte[] rgbData, int keyCount, byte scrollMode, byte speed);
-
-        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int aula_start_per_key_layers(
-            byte[] rgbData, byte[] fxData, int keyCount, byte scrollMode, byte speed);
-
-        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_start_multi_layers(
             byte[] rgbData, int layerCount, int keyCount,
             byte[] fxData, byte[] motionData, byte[] speedData);
-
-        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int aula_start_animation(byte animId, byte speed, byte brightness, byte r, byte g, byte b);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_stop_animation();
@@ -177,13 +164,6 @@ namespace AulaRgbApp
         {
             var buf = new byte[16384];
             int len = aula_list_hid_devices(buf, buf.Length);
-            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
-        }
-
-        public static string GetLastPacketHex()
-        {
-            var buf = new byte[512];
-            int len = aula_get_last_packet_hex(buf, buf.Length);
             return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
         }
     }

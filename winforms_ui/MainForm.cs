@@ -112,7 +112,7 @@ namespace AulaRgbApp
         private int activeProfileIndex;
         private ModernDropdown cbProfile;
         private CheckBox chkAutoStart;
-        private string activeRunMode = "none"; // "none", "static", "effect", "perkey"
+        private string activeRunMode = "effect"; // "none", "static", "effect", "perkey"
         private bool isLoadingSettings;
         private static string AppDataDir => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -206,12 +206,12 @@ namespace AulaRgbApp
                 }
                 else if ((mode == ConnectionMode.Wired || mode == ConnectionMode.Wireless24G) && isPlaying)
                 {
-                    string proc = RustBridge.CheckVendorConflict();
-                    if (!string.IsNullOrEmpty(proc))
+                    string err = RustBridge.GetLastError();
+                    if (!string.IsNullOrEmpty(err) && err.Contains("app hãng"))
                     {
                         RustBridge.aula_stop_animation();
                         SetPlayingState(false);
-                        SetError($"Đã tự dừng hiệu ứng do phát hiện app hãng ({proc}) đang chạy!");
+                        SetError(err);
                     }
                 }
             };
@@ -2175,6 +2175,7 @@ namespace AulaRgbApp
                 isLoadingSettings = false;
             }
             LoadPresetFromFile(GetProfilePath(activeProfileIndex), applyNow: startMinimized);
+            if (activeRunMode != "perkey") activeRunMode = "effect";
 
             if (!startMinimized && RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
             {

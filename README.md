@@ -6,12 +6,14 @@ Phần mềm điều khiển & giả lập RGB cho bàn phím cơ (viết bằng
 
 ## Tính năng chính
 
-- **An toàn tuyệt đối cho mạch & Firmware**:
-  - Chỉ dùng lệnh đọc cấu hình `0x84` và ghi RAM tạm thời (`0x08` USB-C / `0x88` 2.4GHz), **không ghi Flash/EEPROM**.
-  - Giới hạn tốc độ gửi gói tin phần cứng (`45ms` USB-C / `95ms` 2.4GHz) trong khi Live Preview vẫn chạy mượt **45 FPS**.
-  - Tự động chặn ghi phần cứng đối với bàn phím không hỗ trợ (`UnsupportedMock`) và chuyển sang chế độ giả lập an toàn.
-- **13 hiệu ứng động tích hợp**:
-  - Wave, Breathing, Rainbow Cycle, Spectrum, Reactive Ripple, Aurora, Comet, Matrix Rain, Heartbeat / Pulse, Fireflies, Audio Spectrum Equalizer, **Snowfall** (tuyết rơi xếp 5 lớp, click phím để xóa từng lớp tuyết).
+- **Hỗ trợ đa giao thức phần cứng & An toàn tuyệt đối**:
+  - Hỗ trợ **AULA S75 PRO** (`VID 0C45:800A` USB-C / `05AC:024F` 2.4GHz — giao thức Sonix 65-byte, tự động trả về đèn mặc định của hãng khi thoát app).
+  - Hỗ trợ **BY Tech / SinoWealth** (`VID 258A` chuẩn `5A A5`) và **Compx 2.4GHz** (`3554:FA09` / `FA0A`).
+  - Chỉ ghi RAM tạm thời (với hiệu chỉnh Gamma 2.0 cho màu sắc đậm chuẩn màn hình), **không ghi Flash/EEPROM** và không can thiệp Firmware.
+  - Tự động chặn ghi phần cứng đối với bàn phím không hỗ trợ / Bluetooth (`UnsupportedMock`) và chặn xung đột khi phần mềm hãng đang chạy nền.
+- **25 hiệu ứng động & tương tác thực**:
+  - Wave, Breathing, Spectrum Cycle, Diagonal Neon Wave, Center Pulse, Twinkle, Raindrops, Scanner, Fire, Aurora, Police Strobe, Audio Spectrum Equalizer, **Snowfall** (xếp 5 lớp, click xóa từng lớp), **Reactive Ripple / Fade / Laser (Ngang, Dọc, Chữ thập)** theo thao tác gõ phím, Cyber Matrix, Heartbeat ECG, Ocean Tide, Plasma Nebula, Lightning Storm, Candy Carousel, Meteor Shower, Candlelight, DNA Helix.
+  - Hiệu ứng mở app **K-A-H-O-I-I** kèm sóng hồng/xanh trước khi vào preset.
 - **Audio Sync & YouTube Color Sync**:
   - Bắt âm thanh hệ thống qua **WASAPI Loopback** (Spectrum Equalizer 16 cột, VU Meter, Center Pulse, Beat Wave).
   - Đồng bộ màu theo ảnh bìa nhạc/video đang phát trên Windows (SMTC).

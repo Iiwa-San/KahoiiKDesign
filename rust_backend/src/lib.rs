@@ -46,10 +46,19 @@ pub enum ConnectionMode {
     UnsupportedMock = 4,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HwProtocol {
+    None,
+    ByTech520,
+    Compx20,
+    Sonix65,
+}
+
 struct DeviceState {
     api: Option<HidApi>,
     device: Option<HidDevice>,
     mode: ConnectionMode,
+    hw_protocol: HwProtocol,
     device_name: String,
     last_error: String,
     virtual_frame: [[u8; 3]; MAX_KEYS],
@@ -61,6 +70,7 @@ impl DeviceState {
             api: None,
             device: None,
             mode: ConnectionMode::Disconnected,
+            hw_protocol: HwProtocol::None,
             device_name: "Chưa kết nối".to_string(),
             last_error: String::new(),
             virtual_frame: [[0u8; 3]; MAX_KEYS],
@@ -84,6 +94,9 @@ static LAST_CONNECT_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static LAST_RGB_CMD_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static SMOOTH_AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+static VENDOR_CONFLICT_FLAG: AtomicBool = AtomicBool::new(false);
+static VENDOR_CONFLICT_NAME: OnceLock<Mutex<String>> = OnceLock::new();
+static CONFLICT_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static AUDIO_FOCUS: AtomicU32 = AtomicU32::new(0);
 static AUDIO_STYLE: AtomicU32 = AtomicU32::new(4);
 static AUDIO_GRAD_DIR: AtomicU32 = AtomicU32::new(0);
@@ -219,17 +232,136 @@ fn wired_read_config(dev: &HidDevice) -> Result<[u8; 128], String> {
     Ok(cfg)
 }
 
+fn hw_gamma(v: u8) -> u8 {
+    if v == 0 {
+        0
+    } else {
+        ((v as u32 * v as u32 + 127) / 255).max(1) as u8
+    }
+}
+
 fn wired_send_live_frame(dev: &HidDevice, rgb: &[[u8; 3]; MAX_KEYS]) -> Result<(), String> {
     // Interleaved RGB: 126 * 3 = 378 bytes (volatile RAM only, never writes to flash)
     let mut payload = [0u8; 378];
     for (i, c) in rgb.iter().enumerate() {
-        payload[i * 3] = c[0];
-        payload[i * 3 + 1] = c[1];
-        payload[i * 3 + 2] = c[2];
+        payload[i * 3] = hw_gamma(c[0]);
+        payload[i * 3 + 1] = hw_gamma(c[1]);
+        payload[i * 3 + 2] = hw_gamma(c[2]);
     }
     let pkt = build_wired_packet(WIRED_CMD_LIVE_RGB, 378, &payload);
     dev.send_feature_report(&pkt)
         .map_err(|e| format!("send_feature_report(0x08) failed: {e}"))
+}
+
+// ---------------- Sonix 65-byte Feature Report (AULA S75 PRO 0C45:800A / 05AC:024F) ----------------
+
+const SONIX_S75PRO_VID: u16 = 0x0C45;
+const SONIX_S75PRO_PID: u16 = 0x800A;
+const SONIX_S75PRO_DONGLE_VID: u16 = 0x05AC;
+const SONIX_S75PRO_DONGLE_PID: u16 = 0x024F;
+const SONIX_USAGE_PAGE: u16 = 0xFF13;
+
+fn s75pro_light_slot(led_idx: usize) -> Option<usize> {
+    // Maps 16x6 grid (col * 6 + row) to 0-based light_index from S75Pro/layouts/rgb-keyboard.xml
+    let col = led_idx / 6;
+    let row = led_idx % 6;
+    let light_idx_1based = match (row, col) {
+        (0, 0..=12) => Some(1 + col),
+        (0, 13) => Some(119),
+        (1, 0..=12) => Some(19 + col),
+        (1, 13) => Some(103),
+        (1, 15) => Some(117),
+        (2, 0..=12) => Some(37 + col),
+        (2, 13) => Some(67),
+        (2, 15) => Some(120),
+        (3, 0..=11) => Some(55 + col),
+        (3, 13) => Some(85),
+        (4, 0) => Some(73),
+        (4, 1..=10) => Some(73 + col),
+        (4, 11) => Some(84),
+        (4, 13) => Some(101),
+        (5, 0..=2) => Some(91 + col),
+        (5, 3..=8) => Some(94),
+        (5, 9) => Some(95),
+        (5, 10) => Some(96),
+        (5, 11) => Some(98),
+        (5, 12) => Some(99),
+        (5, 13) => Some(100),
+        (5, 14) => Some(102),
+        _ => None,
+    }?;
+    Some(light_idx_1based - 1)
+}
+
+fn sonix_send_live_frame(dev: &HidDevice, rgb: &[[u8; 3]; MAX_KEYS]) -> Result<(), String> {
+    // 1. Start volatile RGB stream: 04 20 ... [8] = 08 (8 * 64 = 512 bytes) + GetFeature ACK
+    let mut start_pkt = [0u8; 65];
+    start_pkt[1] = 0x04;
+    start_pkt[2] = 0x20;
+    start_pkt[9] = 0x08;
+    dev.send_feature_report(&start_pkt)
+        .map_err(|e| format!("Sonix start(0x04 0x20) failed: {e}"))?;
+    thread::sleep(Duration::from_millis(5));
+    let mut ack = [0u8; 65];
+    for _ in 0..3 {
+        let _ = dev.get_feature_report(&mut ack);
+        if ack[4] == 0x01 {
+            break;
+        }
+        if ack[4] == 0xFF {
+            thread::sleep(Duration::from_millis(10));
+            dev.send_feature_report(&start_pkt)
+                .map_err(|e| format!("Sonix start retry failed: {e}"))?;
+            thread::sleep(Duration::from_millis(6));
+            ack = [0u8; 65];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Build 512-byte (128 * 4: [light_id, R, G, B]) per-key buffer
+    let mut buf = [0u8; 512];
+    for idx in 0..ACTIVE_KEY_COUNT {
+        if let Some(slot) = s75pro_light_slot(idx) {
+            if slot < 127 {
+                let light_id = (slot + 1) as u8; // 1-based light_index from rgb-keyboard.xml
+                let off = (slot + 1) * 4;
+                buf[off] = light_id;
+                buf[off + 1] = hw_gamma(rgb[idx][0]);
+                buf[off + 2] = hw_gamma(rgb[idx][1]);
+                buf[off + 3] = hw_gamma(rgb[idx][2]);
+            }
+        }
+    }
+
+    // 3. Send 8 x 64-byte Feature Reports
+    for chunk_idx in 0..8 {
+        let mut pkt = [0u8; 65];
+        pkt[1..65].copy_from_slice(&buf[chunk_idx * 64..(chunk_idx + 1) * 64]);
+        dev.send_feature_report(&pkt)
+            .map_err(|e| format!("Sonix chunk {chunk_idx} failed: {e}"))?;
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // 4. Commit frame: 04 02 + GetFeature ACK
+    let mut end_pkt = [0u8; 65];
+    end_pkt[1] = 0x04;
+    end_pkt[2] = 0x02;
+    dev.send_feature_report(&end_pkt)
+        .map_err(|e| format!("Sonix commit(0x04 0x02) failed: {e}"))?;
+    thread::sleep(Duration::from_millis(5));
+    ack = [0u8; 65];
+    let _ = dev.get_feature_report(&mut ack);
+    Ok(())
+}
+
+fn sonix_restore_default_lighting(dev: &HidDevice) {
+    // 04 F0 tells the Sonix MCU to exit live PC RGB mode and resume onboard lighting
+    let mut pkt = [0u8; 65];
+    pkt[1] = 0x04;
+    pkt[2] = 0xF0;
+    let _ = dev.send_feature_report(&pkt);
+    thread::sleep(Duration::from_millis(10));
 }
 
 // ---------------- Wireless 2.4GHz 20-byte Output Report Helpers ----------------
@@ -794,7 +926,7 @@ fn render_audio_gradient_frame(
             let smooth_fill = fill * fill * (3.0 - 2.0 * fill);
             let tip_mix = if fill > 0.05 && fill < 0.95 { 0.40 * smooth_fill } else { 0.0 };
             let base_col = lerp_rgb(grad_col, [255, 255, 255], tip_mix);
-            let scale = bri * (0.04 + 0.96 * smooth_fill);
+            let scale = bri * smooth_fill;
             *cell = [
                 (base_col[0] as f32 * scale) as u8,
                 (base_col[1] as f32 * scale) as u8,
@@ -803,13 +935,14 @@ fn render_audio_gradient_frame(
             continue;
         }
 
+        let active_gate = (level * 12.0).clamp(0.0, 1.0);
         let scale = match style {
             // 1: Gradient VU Meter (left -> right) with smooth soft-knee edge
             1 => {
                 let pos = level * 15.5;
                 let edge = ((pos - col + 1.2) / 1.6).clamp(0.0, 1.0);
                 let soft = edge * edge * (3.0 - 2.0 * edge);
-                bri * (0.06 + soft * (0.39 + 0.55 * level))
+                bri * soft * (0.35 + 0.65 * level) * active_gate
             }
             // 2: Gradient Center Pulse with smooth radial feather
             2 => {
@@ -817,13 +950,13 @@ fn render_audio_gradient_frame(
                 let pos = level * 8.0;
                 let edge = ((pos - dist_cols + 1.2) / 1.6).clamp(0.0, 1.0);
                 let soft = edge * edge * (3.0 - 2.0 * edge);
-                bri * (0.06 + soft * (0.39 + 0.55 * level))
+                bri * soft * (0.35 + 0.65 * level) * active_gate
             }
             // 3: Gradient Beat Wave
             _ => {
                 let wave = 0.5 + 0.5 * ((col * 0.45) - t * 2.4).sin();
                 let shift_col = lerp_rgb(c1, c2, wave);
-                let pulse = bri * (0.14 + 0.86 * level);
+                let pulse = bri * level;
                 *cell = [
                     (shift_col[0] as f32 * pulse) as u8,
                     (shift_col[1] as f32 * pulse) as u8,
@@ -1047,6 +1180,7 @@ fn spawn_wasapi_loopback(
 fn vendor_brand_name(vid: u16) -> Option<&'static str> {
     match vid {
         0x258A => Some("AULA / BY Tech"),
+        0x0C45 => Some("AULA / Sonix"),
         0x3554 => Some("AULA / Compx / Xingmeng"),
         0x320F => Some("Leobog / Ajazz"),
         0x248A => Some("Royal Kludge"),
@@ -1060,8 +1194,8 @@ fn vendor_brand_name(vid: u16) -> Option<&'static str> {
     }
 }
 
-fn probe_wired(api: &HidApi) -> Option<(HidDevice, String)> {
-    // Auto-detect any BY Tech / Sinowealth (VID 258A) keyboard that answers read-only 0x84 with 5A A5
+fn probe_wired(api: &HidApi) -> Option<(HidDevice, String, HwProtocol)> {
+    // 1. Auto-detect BY Tech / Sinowealth (VID 258A) via read-only 0x84 -> 5A A5
     for info in api.device_list() {
         if info.vendor_id() == WIRED_VID {
             if let Ok(dev) = info.open_device(api) {
@@ -1070,15 +1204,30 @@ fn probe_wired(api: &HidApi) -> Option<(HidDevice, String)> {
                         .product_string()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("BY Tech Keyboard");
-                    return Some((dev, format!("{prod} (Wired USB-C)")));
+                    return Some((dev, format!("{prod} (Wired USB-C)"), HwProtocol::ByTech520));
                 }
+            }
+        }
+    }
+    // 2. Sonix AULA S75 PRO (0C45:800A, UsagePage 0xFF13, 65-byte Feature Report)
+    for info in api.device_list() {
+        if info.vendor_id() == SONIX_S75PRO_VID
+            && info.product_id() == SONIX_S75PRO_PID
+            && info.usage_page() == SONIX_USAGE_PAGE
+        {
+            if let Ok(dev) = info.open_device(api) {
+                let prod = info
+                    .product_string()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("AULA S75 PRO");
+                return Some((dev, format!("{prod} (Sonix USB-C)"), HwProtocol::Sonix65));
             }
         }
     }
     None
 }
 
-fn probe_dongle(api: &HidApi) -> Option<(HidDevice, String)> {
+fn probe_dongle(api: &HidApi) -> Option<(HidDevice, String, HwProtocol)> {
     const DONGLE_PIDS: &[u16] = &[DONGLE_PID, 0xFA0A];
     for info in api.device_list() {
         if info.vendor_id() == DONGLE_VID
@@ -1090,7 +1239,15 @@ fn probe_dongle(api: &HidApi) -> Option<(HidDevice, String)> {
                     .product_string()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("2.4GHz Wireless Keyboard");
-                return Some((dev, format!("{prod} (2.4GHz Receiver)")));
+                return Some((dev, format!("{prod} (2.4GHz Receiver)"), HwProtocol::Compx20));
+            }
+        }
+        if info.vendor_id() == SONIX_S75PRO_DONGLE_VID
+            && info.product_id() == SONIX_S75PRO_DONGLE_PID
+            && info.usage_page() == SONIX_USAGE_PAGE
+        {
+            if let Ok(dev) = info.open_device(api) {
+                return Some((dev, "AULA S75 PRO (2.4GHz Receiver)".to_string(), HwProtocol::Sonix65));
             }
         }
     }
@@ -1139,6 +1296,16 @@ fn probe_unsupported_keyboard(api: &HidApi) -> Option<String> {
 
 #[no_mangle]
 pub extern "C" fn aula_init() -> i32 {
+    if !CONFLICT_WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+        thread::spawn(|| loop {
+            let found = detect_vendor_app_process();
+            if let Ok(mut name_guard) = VENDOR_CONFLICT_NAME.get_or_init(|| Mutex::new(String::new())).lock() {
+                *name_guard = found.clone().unwrap_or_default();
+            }
+            VENDOR_CONFLICT_FLAG.store(found.is_some(), Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(2000));
+        });
+    }
     let mut st = state().lock().unwrap();
     match HidApi::new() {
         Ok(api) => {
@@ -1157,8 +1324,14 @@ pub extern "C" fn aula_init() -> i32 {
 pub extern "C" fn aula_shutdown() {
     stop_animation_sync();
     let mut st = state().lock().unwrap();
+    if st.hw_protocol == HwProtocol::Sonix65 {
+        if let Some(dev) = st.device.as_ref() {
+            sonix_restore_default_lighting(dev);
+        }
+    }
     st.device = None;
     st.api = None;
+    st.hw_protocol = HwProtocol::None;
     st.mode = ConnectionMode::Disconnected;
 }
 
@@ -1195,17 +1368,19 @@ pub extern "C" fn aula_connect() -> i32 {
         return -1;
     }
 
-    if let Some((dev, name)) = probe_wired(api) {
+    if let Some((dev, name, proto)) = probe_wired(api) {
         st.device = Some(dev);
         st.mode = ConnectionMode::Wired;
+        st.hw_protocol = proto;
         st.device_name = name;
         st.last_error.clear();
         return ConnectionMode::Wired as i32;
     }
 
-    if let Some((dev, name)) = probe_dongle(api) {
+    if let Some((dev, name, proto)) = probe_dongle(api) {
         st.device = Some(dev);
         st.mode = ConnectionMode::Wireless24G;
+        st.hw_protocol = proto;
         st.device_name = name;
         st.last_error.clear();
         return ConnectionMode::Wireless24G as i32;
@@ -1388,10 +1563,11 @@ fn send_hw_frame_or_disconnect(
     let Some(dev) = guard.device.as_ref() else {
         return false;
     };
-    let res = match mode {
-        ConnectionMode::Wired => wired_send_live_frame(dev, frame),
-        ConnectionMode::Wireless24G => dongle_send_per_key(dev, frame),
-        _ => Ok(()),
+    let res = match guard.hw_protocol {
+        HwProtocol::ByTech520 => wired_send_live_frame(dev, frame),
+        HwProtocol::Compx20 => dongle_send_per_key(dev, frame),
+        HwProtocol::Sonix65 => sonix_send_live_frame(dev, frame),
+        HwProtocol::None => Ok(()),
     };
     match res {
         Ok(()) => {
@@ -1432,28 +1608,30 @@ where
         let mut render_fn = init_fn(thread_stop.clone());
         let start = Instant::now();
         let interval = Duration::from_millis(VIRTUAL_FRAME_INTERVAL_MS);
-        let hw_min_gap = match mode {
-            ConnectionMode::Wired => Duration::from_millis(WIRED_MIN_HW_GAP_MS),
-            ConnectionMode::Wireless24G => Duration::from_millis(DONGLE_MIN_HW_GAP_MS),
-            _ => Duration::ZERO,
+        let hw_proto = state().lock().map(|s| s.hw_protocol).unwrap_or(HwProtocol::None);
+        let hw_min_gap = match hw_proto {
+            HwProtocol::ByTech520 => Duration::from_millis(WIRED_MIN_HW_GAP_MS),
+            HwProtocol::Sonix65 => Duration::from_millis(50),
+            HwProtocol::Compx20 => Duration::from_millis(DONGLE_MIN_HW_GAP_MS),
+            HwProtocol::None => Duration::ZERO,
         };
         let mut last_hw_write = Instant::now() - hw_min_gap;
-        let mut last_conflict_check = Instant::now();
         let mut last_tick = Instant::now();
         let mut consecutive_hw_errors: u8 = 0;
 
         while !thread_stop.load(Ordering::SeqCst) {
             if (mode == ConnectionMode::Wired || mode == ConnectionMode::Wireless24G)
-                && last_conflict_check.elapsed() >= Duration::from_millis(1500)
+                && VENDOR_CONFLICT_FLAG.load(Ordering::Relaxed)
             {
-                last_conflict_check = Instant::now();
-                if let Some(proc_name) = detect_vendor_app_process() {
-                    let mut guard = state().lock().unwrap();
-                    guard.set_error(format!(
-                        "Đã tự dừng do phát hiện app hãng ({proc_name}) đang chạy!"
-                    ));
-                    break;
-                }
+                let proc_name = VENDOR_CONFLICT_NAME
+                    .get()
+                    .and_then(|m| m.lock().ok().map(|s| s.clone()))
+                    .unwrap_or_else(|| "Vendor App".to_string());
+                let mut guard = state().lock().unwrap();
+                guard.set_error(format!(
+                    "Đã tự dừng do phát hiện app hãng ({proc_name}) đang chạy!"
+                ));
+                break;
             }
             let tick_start = Instant::now();
             let dt = last_tick.elapsed().as_secs_f32().min(0.1);
@@ -1468,8 +1646,9 @@ where
                 } else if guard.device.is_none() {
                     break;
                 } else if last_hw_write.elapsed() >= hw_min_gap {
+                    let ok = send_hw_frame_or_disconnect(&mut guard, mode, &frame, &mut consecutive_hw_errors);
                     last_hw_write = Instant::now();
-                    if !send_hw_frame_or_disconnect(&mut guard, mode, &frame, &mut consecutive_hw_errors) {
+                    if !ok {
                         break;
                     }
                 }
@@ -1493,7 +1672,13 @@ where
 pub extern "C" fn aula_disconnect() {
     stop_animation_sync();
     let mut st = state().lock().unwrap();
+    if st.hw_protocol == HwProtocol::Sonix65 {
+        if let Some(dev) = st.device.as_ref() {
+            sonix_restore_default_lighting(dev);
+        }
+    }
     st.device = None;
+    st.hw_protocol = HwProtocol::None;
     st.mode = ConnectionMode::Disconnected;
     st.device_name = "Chưa kết nối".to_string();
 }
@@ -1591,17 +1776,23 @@ fn send_static_frame(rgb: [[u8; 3]; MAX_KEYS]) -> i32 {
         let mut st = state().lock().unwrap();
         st.virtual_frame = rgb;
 
-        let res = match mode {
-            ConnectionMode::Wired => match st.device.as_ref() {
+        let res = match st.hw_protocol {
+            HwProtocol::ByTech520 => match st.device.as_ref() {
                 Some(dev) => wired_send_live_frame(dev, &rgb),
                 None => Err("Chưa kết nối bàn phím.".to_string()),
             },
-            ConnectionMode::Wireless24G => match st.device.as_ref() {
+            HwProtocol::Compx20 => match st.device.as_ref() {
                 Some(dev) => dongle_send_per_key(dev, &rgb),
                 None => Err("Chưa kết nối bàn phím.".to_string()),
             },
-            ConnectionMode::VirtualMock | ConnectionMode::UnsupportedMock => Ok(()),
-            ConnectionMode::Disconnected => Err("Chưa kết nối bàn phím.".to_string()),
+            HwProtocol::Sonix65 => match st.device.as_ref() {
+                Some(dev) => sonix_send_live_frame(dev, &rgb),
+                None => Err("Chưa kết nối bàn phím.".to_string()),
+            },
+            HwProtocol::None => match mode {
+                ConnectionMode::VirtualMock | ConnectionMode::UnsupportedMock => Ok(()),
+                _ => Err("Chưa kết nối bàn phím.".to_string()),
+            },
         };
 
         if let Err(e) = res {

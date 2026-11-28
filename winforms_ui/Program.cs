@@ -9,8 +9,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Kahoii K Design")]
 [assembly: AssemblyDescription("Kahoii K Design — Mechanical Keyboard RGB Studio")]
 [assembly: AssemblyCompany("Kahoii")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 namespace AulaRgbApp
 {

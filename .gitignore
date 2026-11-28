@@ -8,3 +8,6 @@ winforms_ui/obj/
 .vs/
 *.user
 *.suo
+
+# Vendor driver binaries
+S75Pro/
