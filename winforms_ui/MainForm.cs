@@ -1178,15 +1178,31 @@ namespace AulaRgbApp
                 var cur = (mode == 1 && activeStopEdit == 2) ? solidColor2 : solidColor1;
                 lblHex.Text = $"#{cur.R:X2}{cur.G:X2}{cur.B:X2}";
             }
-            if (audioMeter != null)
-            {
-                audioMeter.Color1 = isColorful ? Color.Magenta : solidColor1;
-                audioMeter.Color2 = isColorful ? Color.Cyan : solidColor2;
-                audioMeter.Invalidate();
-            }
+            SyncAudioMeterColors();
             pnlColorGradBar.Invalidate();
             UpdateDirectionVisibility();
             if (applyLive) ApplyColorLive();
+        }
+
+        private void SyncAudioMeterColors()
+        {
+            if (audioMeter == null) return;
+            if (activeColorMode == 2)
+            {
+                audioMeter.Color1 = Color.Magenta;
+                audioMeter.Color2 = Color.Cyan;
+            }
+            else if (activeColorMode == 1)
+            {
+                audioMeter.Color1 = solidColor1;
+                audioMeter.Color2 = solidColor2;
+            }
+            else
+            {
+                audioMeter.Color1 = solidColor1;
+                audioMeter.Color2 = solidColor1;
+            }
+            audioMeter.Invalidate();
         }
 
         private void UpdateDirectionVisibility()
@@ -1746,6 +1762,14 @@ namespace AulaRgbApp
 
         private void RefreshLivePreview()
         {
+            if (audioMeter != null)
+            {
+                audioMeter.Level = (isPlaying && IsSpectrumEqualizerSelected())
+                    ? RustBridge.aula_get_audio_level()
+                    : 0f;
+            }
+
+            if (pages.Count > 2 && !pages[2].Visible) return;
             if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
             int count = RustBridge.aula_get_frame_buffer(frameBuf, 96);
             if (count <= 0) return;
@@ -1759,11 +1783,6 @@ namespace AulaRgbApp
                     if (previewKeys[i].KeyColor != c)
                         previewKeys[i].KeyColor = c;
                 }
-            }
-
-            if (audioMeter != null && isPlaying && IsSpectrumEqualizerSelected())
-            {
-                audioMeter.Level = RustBridge.aula_get_audio_level();
             }
         }
 
@@ -2161,10 +2180,10 @@ namespace AulaRgbApp
             {
                 if (RustBridge.aula_play_welcome_smiley() == 0)
                 {
-                    SetInfo("Chào bạn! (^ ◡ ^)");
+                    SetInfo("Kahoii K Design — Xin chào!");
                     welcomeTimer?.Stop();
                     welcomeTimer?.Dispose();
-                    welcomeTimer = new Timer { Interval = 2650 };
+                    welcomeTimer = new Timer { Interval = 5050 };
                     welcomeTimer.Tick += (s, e) =>
                     {
                         welcomeTimer.Stop();
@@ -2311,6 +2330,7 @@ namespace AulaRgbApp
             lblBlueVal.Text = c.B.ToString();
             activeBrushColor = c;
             if (pnlBrushPreview != null) pnlBrushPreview.BackColor = c;
+            SyncAudioMeterColors();
             if (applyLive) ApplyColorLive();
         }
 
@@ -3132,10 +3152,10 @@ namespace AulaRgbApp
                 {
                     e.Graphics.FillPath(bg, path);
                     int fillW = (int)((Width - 4) * level);
-                    if (fillW > 6)
+                    if (fillW > 2)
                     {
                         var fillRect = new Rectangle(2, 2, fillW, Height - 4);
-                        using (var fillPath = RoundedRect(fillRect, 5))
+                        using (var fillPath = RoundedRect(fillRect, Math.Min(5, fillW / 2)))
                         using (var grad = new LinearGradientBrush(rect, Color1, Color2, 0f))
                         {
                             e.Graphics.FillPath(grad, fillPath);

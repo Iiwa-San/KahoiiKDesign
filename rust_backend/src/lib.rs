@@ -83,6 +83,7 @@ static SNOW_GRID: OnceLock<Mutex<[[u8; 6]; 16]>> = OnceLock::new();
 static LAST_CONNECT_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static LAST_RGB_CMD_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
 static AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+static SMOOTH_AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static AUDIO_FOCUS: AtomicU32 = AtomicU32::new(0);
 static AUDIO_STYLE: AtomicU32 = AtomicU32::new(4);
 static AUDIO_GRAD_DIR: AtomicU32 = AtomicU32::new(0);
@@ -104,6 +105,14 @@ fn set_audio_level(v: f32) {
 
 fn get_audio_level() -> f32 {
     f32::from_bits(AUDIO_LEVEL_BITS.load(Ordering::SeqCst))
+}
+
+fn set_smooth_audio_level(v: f32) {
+    SMOOTH_AUDIO_LEVEL_BITS.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+fn get_smooth_audio_level() -> f32 {
+    f32::from_bits(SMOOTH_AUDIO_LEVEL_BITS.load(Ordering::Relaxed))
 }
 
 fn set_spectrum_bands(bands: &[f32; 16]) {
@@ -2158,50 +2167,79 @@ pub extern "C" fn aula_play_welcome_smiley() -> i32 {
 
     spawn_frame_worker(mode, move |t, _dt| {
         let mut frame = [[0u8; 3]; MAX_KEYS];
-        let env = if t < 0.30 {
-            (t / 0.30).clamp(0.0, 1.0)
-        } else if t > 2.30 {
-            (1.0 - (t - 2.30) / 0.30).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
 
-        let blink1 = (0.75..=0.95).contains(&t);
-        let blink2 = (1.50..=1.72).contains(&t);
-        let eyes_closed = blink1 || blink2;
+        let brand_blue = [88u8, 130u8, 255u8];
+        let brand_pink = [255u8, 70u8, 175u8];
 
-        // Eyes: col 4 (4, R) and col 10 (0, P)
-        let eye_col = [0u8, 225u8, 255u8];
-        let eye_keys: &[(usize, usize)] = if eyes_closed {
-            &[(4, 2), (5, 2), (9, 2), (10, 2)] // Flat closed eyes "-"
-        } else {
-            &[(4, 1), (4, 2), (10, 1), (10, 2)] // Tall open eyes
-        };
-        for &(c, r) in eye_keys {
-            frame[c * 6 + r] = [
-                (eye_col[0] as f32 * env) as u8,
-                (eye_col[1] as f32 * env) as u8,
-                (eye_col[2] as f32 * env) as u8,
-            ];
+        // Phase 1 (0.0s - 3.5s): Each letter of K-A-H-O-I-I lights for 0.5s, spaced 0.6s apart
+        let seq: &[(usize, usize, f32, [u8; 3])] = &[
+            (8, 3, 0.0, brand_blue), // K: 0.0 - 0.5s
+            (1, 3, 0.6, brand_pink), // A: 0.6 - 1.1s
+            (6, 3, 1.2, brand_blue), // H: 1.2 - 1.7s
+            (9, 2, 1.8, brand_pink), // O: 1.8 - 2.3s
+            (8, 2, 2.4, brand_blue), // I: 2.4 - 2.9s
+            (8, 2, 3.0, brand_pink), // I: 3.0 - 3.5s
+        ];
+
+        for &(c, r, start_t, col) in seq {
+            if t >= start_t && t <= start_t + 0.5 {
+                let local = t - start_t;
+                let intensity = if local < 0.06 {
+                    local / 0.06
+                } else if local > 0.40 {
+                    (0.50 - local) / 0.10
+                } else {
+                    1.0
+                }
+                .clamp(0.0, 1.0);
+                frame[c * 6 + r] = [
+                    (col[0] as f32 * intensity) as u8,
+                    (col[1] as f32 * intensity) as u8,
+                    (col[2] as f32 * intensity) as u8,
+                ];
+            }
         }
 
-        // Cute rosy cheeks on S (2, 3) and ' (11, 3)
-        for &(c, r) in &[(2usize, 3usize), (11, 3)] {
-            frame[c * 6 + r] = [
-                (255.0 * 0.45 * env) as u8,
-                (90.0 * 0.45 * env) as u8,
-                (160.0 * 0.45 * env) as u8,
-            ];
-        }
+        // Phase 2 (3.5s - 5.0s): Pink wave leads outward, followed by a blue trail
+        if t >= 3.50 {
+            let wt = t - 3.50;
+            let pink_radius = wt * 11.5;
+            let blue_radius = (wt - 0.22).max(0.0) * 11.5;
+            let tail_fade = if t > 4.65 {
+                (1.0 - (t - 4.65) / 0.35).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
 
-        // Smile curve: D (3,3), V..,(4..8, 4), ; (10,3)
-        let smile_col = [255u8, 215u8, 70u8];
-        for &(c, r) in &[(3usize, 3usize), (10, 3), (4, 4), (5, 4), (6, 4), (7, 4), (8, 4)] {
-            frame[c * 6 + r] = [
-                (smile_col[0] as f32 * env) as u8,
-                (smile_col[1] as f32 * env) as u8,
-                (smile_col[2] as f32 * env) as u8,
-            ];
+            for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                let col_idx = idx / 6;
+                let row_idx = idx % 6;
+                let kx = physical_col_x(col_idx, row_idx);
+                let ky = row_idx as f32;
+                let dx = kx - 7.75;
+                let dy = (ky - 2.5) * 1.45;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                let pink_ring = (-((dist - pink_radius) * 0.95).powi(2)).exp() * tail_fade;
+                let blue_ring = if wt >= 0.22 {
+                    (-((dist - blue_radius) * 0.80).powi(2)).exp() * tail_fade
+                } else {
+                    0.0
+                };
+
+                let pr = brand_pink[0] as f32 * pink_ring;
+                let pg = brand_pink[1] as f32 * pink_ring;
+                let pb = brand_pink[2] as f32 * pink_ring;
+
+                let br = brand_blue[0] as f32 * blue_ring;
+                let bg = brand_blue[1] as f32 * blue_ring;
+                let bb = brand_blue[2] as f32 * blue_ring;
+
+                let r = (pr + br).min(255.0) as u8;
+                let g = (pg + bg).min(255.0) as u8;
+                let b = (pb + bb).min(255.0) as u8;
+                *cell = [cell[0].max(r), cell[1].max(g), cell[2].max(b)];
+            }
         }
 
         frame
@@ -2213,12 +2251,13 @@ pub extern "C" fn aula_play_welcome_smiley() -> i32 {
 pub extern "C" fn aula_stop_animation() -> i32 {
     stop_animation_sync();
     set_audio_level(0.0);
+    set_smooth_audio_level(0.0);
     0
 }
 
 #[no_mangle]
 pub extern "C" fn aula_get_audio_level() -> f32 {
-    get_audio_level()
+    get_smooth_audio_level()
 }
 
 #[no_mangle]
@@ -2395,6 +2434,7 @@ pub extern "C" fn aula_start_audio_gradient(
                 1.0 - (-dt * 8.5).exp()
             };
             smooth_lvl += (target_lvl - smooth_lvl) * alpha_lvl;
+            set_smooth_audio_level(smooth_lvl);
 
             let raw_bands = get_spectrum_bands();
             for b in 0..16 {
