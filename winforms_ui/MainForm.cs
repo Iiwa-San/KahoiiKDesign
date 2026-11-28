@@ -3,10 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
-using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -34,54 +32,80 @@ namespace AulaRgbApp
         // Navigation
         private readonly List<Button> navButtons = new List<Button>();
         private readonly List<Panel> pages = new List<Panel>();
-        private int activeTabIndex = 0;
 
-        // Tab 1: Solid & Rust Animations
+        // Tab 1: Tùy Chỉnh (Solid + Rust Animations + Audio/YouTube Sync)
+        private Panel pnlLeftSolid;
+        private Panel pnlRightNormalAnim;
+        private Panel pnlRightAudioEq;
         private Panel pnlColorPreview;
+        private Panel pnlColorStop2;
+        private Panel pnlColorPickers;
+        private GradientPreviewPanel pnlColorGradBar;
+        private ModernButton btnModeSingle, btnModeGradient, btnPickDialog;
+        private CheckBox chkColorSync;
+        private byte activeColorMode = 0; // 0 = Single, 1 = Gradient, 2 = Colorful
+        private int activeStopEdit = 1;
+        private Color solidColor1 = Color.FromArgb(0, 180, 255);
+        private Color solidColor2 = Color.FromArgb(255, 60, 160);
+        private DateTime lastLiveApply = DateTime.MinValue;
         private ModernSlider slRed, slGreen, slBlue, slBrightness, slSpeed;
         private Label lblRedVal, lblGreenVal, lblBlueVal, lblHex, lblBriVal, lblSpdVal;
-        private ComboBox cbRustAnim;
+        private ModernDropdown cbRustAnim;
+        private ModernDropdown cbWaveDir;
         private ModernButton btnPlayPause;
+        private ModernButton btnStopEffect;
         private bool isPlaying;
 
-        // Tab 2: Per-Key 75% Layout
-        private readonly Color[] perKeyColors = new Color[80];
+        // Tab 2: Multi-Layer Per-Key Layout (4 independent priority layers)
+        private const int LayerCount = 4;
+        private readonly Color[,] layerColors = new Color[LayerCount, 96];
+        private readonly byte[] layerEffects = new byte[LayerCount];
+        private readonly byte[] layerMotions = new byte[LayerCount];
+        private readonly byte[] layerSpeeds = { 5, 5, 5, 5 };
+        private int activeLayer = 0;
         private readonly List<KeyCapControl> keyButtons = new List<KeyCapControl>();
         private Color activeBrushColor = Color.FromArgb(0, 180, 255);
         private Panel pnlBrushPreview;
+        private Panel kbBoardHost;
+        private Panel previewBoardHost;
+        private ModernDropdown cbActiveLayer;
+        private ModernDropdown cbKeyLayout;
+        private ModernDropdown cbLayerEffect;
+        private ModernDropdown cbLayerMotion;
+        private ModernSlider slPerKeySpeed;
+        private Label lblPerKeySpdVal;
+        private bool syncingLayerUi;
+        private int activeLayoutIndex = 0; // 0=75%, 1=65%, 2=60%, 3=TKL 80%
 
-        // Tab 3: Live Preview & Packet Inspector
+        // Tab 3: Live Preview
         private readonly List<KeyCapControl> previewKeys = new List<KeyCapControl>();
-        private Label lblPacketHex;
         private Timer previewTimer;
-        private readonly byte[] frameBuf = new byte[80 * 3];
+        private readonly byte[] frameBuf = new byte[96 * 3];
 
-        // Tab 4: Audio + YouTube Thumbnail Gradient Sync
-        private TextBox txtYoutubeUrl;
-        private PictureBox picThumbnail;
-        private GradientPreviewPanel pnlGradientBar;
-        private Panel pnlGradStop1, pnlGradStop2;
-        private Label lblGradHex1, lblGradHex2;
-        private Color gradColor1 = Color.FromArgb(255, 50, 120);
-        private Color gradColor2 = Color.FromArgb(40, 180, 255);
-        private ComboBox cbAudioStyle;
-        private Panel pnlEqDirection;
-        private ComboBox cbGradDir;
+        // Audio + YouTube Thumbnail Gradient Sync
+        private ModernDropdown cbAudioStyle;
+        private ModernDropdown cbGradDir;
         private ModernSlider slAudioSens, slAudioBri;
         private Label lblAudioSensVal, lblAudioBriVal;
         private AudioMeterControl audioMeter;
-        private ModernButton btnAudioPlayPause;
-        private CheckBox chkAutoMediaSync;
         private Label lblNowPlaying;
         private Timer mediaPollTimer;
         private string lastMediaTitle = string.Empty;
         private bool isPollingMedia;
-        private bool isAudioPlaying;
 
         private bool updatingSliders;
 
         private const string AppBrandName = "Kahoii K Design";
         private Timer hotPlugTimer;
+        private NotifyIcon trayIcon;
+        private ContextMenuStrip trayMenu;
+        private bool shownTrayTip;
+        private string activeRunMode = "none"; // "none", "static", "effect", "perkey"
+        private bool isLoadingSettings;
+        private static string SettingsFilePath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "KahoiiKDesign",
+            "settings.ini");
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -113,18 +137,20 @@ namespace AulaRgbApp
         public MainForm()
         {
             Text = $"{AppBrandName} - Chưa kết nối";
-            Size = new Size(1020, 690);
-            MinimumSize = new Size(980, 650);
+            Size = new Size(1020, 732);
+            MinimumSize = new Size(1000, 710);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = BgDark;
             ForeColor = TextPrimary;
             Font = new Font("Segoe UI", 9.5f);
 
-            for (int i = 0; i < perKeyColors.Length; i++)
-                perKeyColors[i] = Color.FromArgb(0, 180, 255);
+            for (int l = 0; l < LayerCount; l++)
+                for (int i = 0; i < 96; i++)
+                    layerColors[l, i] = Color.Black;
 
             BuildUi();
             TryConnect();
+            LoadSettings();
 
             try
             {
@@ -132,19 +158,109 @@ namespace AulaRgbApp
             }
             catch { }
 
+            InitializeTray();
+
             hotPlugTimer = new Timer { Interval = 2500 };
             hotPlugTimer.Tick += (s, e) =>
             {
                 var mode = (ConnectionMode)RustBridge.aula_get_connection_mode();
-                if (mode == ConnectionMode.Disconnected
-                    || mode == ConnectionMode.BluetoothReadOnly
-                    || mode == ConnectionMode.OtherDeviceReadOnly)
+                if (mode == ConnectionMode.Disconnected)
                 {
                     int res = RustBridge.aula_connect();
                     if (res > 0) UpdateConnectionStatus();
                 }
             };
             hotPlugTimer.Start();
+        }
+
+        private void InitializeTray()
+        {
+            trayMenu = new ContextMenuStrip
+            {
+                Renderer = new DarkMenuRenderer(),
+                ShowImageMargin = false,
+                Font = Font,
+                BackColor = BgCard,
+                ForeColor = TextPrimary
+            };
+
+            var miOpen = new ToolStripMenuItem("Mở Kahoii K Design") { BackColor = BgCard, ForeColor = TextPrimary };
+            miOpen.Click += (s, e) => RestoreFromTray();
+
+            var miStopLed = new ToolStripMenuItem("Dừng hiệu ứng LED") { BackColor = BgCard, ForeColor = TextPrimary };
+            miStopLed.Click += (s, e) => RustBridge.aula_stop_animation();
+
+            var miExit = new ToolStripMenuItem("Thoát hẳn") { BackColor = BgCard, ForeColor = Color.FromArgb(245, 110, 110) };
+            miExit.Click += (s, e) => Close();
+
+            trayMenu.Items.Add(miOpen);
+            trayMenu.Items.Add(miStopLed);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(miExit);
+
+            trayIcon = new NotifyIcon
+            {
+                Icon = Icon ?? SystemIcons.Application,
+                Text = AppBrandName,
+                ContextMenuStrip = trayMenu,
+                Visible = true
+            };
+            trayIcon.DoubleClick += (s, e) => RestoreFromTray();
+        }
+
+        private void MinimizeToTray()
+        {
+            ShowInTaskbar = false;
+            Hide();
+            if (!shownTrayTip)
+            {
+                shownTrayTip = true;
+                trayIcon?.ShowBalloonTip(2000, AppBrandName, "Ứng dụng đang chạy thu gọn ở khay hệ thống để duy trì LED.", ToolTipIcon.Info);
+            }
+        }
+
+        private void RestoreFromTray()
+        {
+            Show();
+            WindowState = FormWindowState.Normal;
+            ShowInTaskbar = true;
+            TopMost = true;
+            TopMost = false;
+            Activate();
+        }
+
+        public void WakeupFromTray() => RestoreFromTray();
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (WindowState == FormWindowState.Minimized)
+            {
+                MinimizeToTray();
+            }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            SaveSettings();
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            hotPlugTimer?.Stop();
+            hotPlugTimer?.Dispose();
+            previewTimer?.Stop();
+            previewTimer?.Dispose();
+            mediaPollTimer?.Stop();
+            mediaPollTimer?.Dispose();
+            if (trayIcon != null)
+            {
+                trayIcon.Visible = false;
+                trayIcon.Dispose();
+            }
+            trayMenu?.Dispose();
+            base.OnFormClosed(e);
         }
 
         private void BuildUi()
@@ -252,14 +368,14 @@ namespace AulaRgbApp
                 BackColor = Color.Transparent
             };
 
-            string[] tabTitles = { "Màu Tĩnh & Hiệu Ứng", "Tùy Chỉnh Từng Phím (75%)", "Live Preview (Giả Lập)", "Audio + YouTube Sync" };
+            string[] tabTitles = { "Tùy Chỉnh", "Tùy Chỉnh Từng Phím", "Live Preview (Giả Lập)" };
             for (int i = 0; i < tabTitles.Length; i++)
             {
                 int idx = i;
                 var nb = new ModernButton
                 {
                     Text = tabTitles[i],
-                    Size = new Size(idx == 1 ? 210 : 185, 34),
+                    Size = new Size(idx == 1 ? 210 : 170, 34),
                     Margin = new Padding(0, 0, 8, 0),
                     CornerRadius = 8,
                     Font = new Font("Segoe UI Semibold", 9.2f),
@@ -302,15 +418,13 @@ namespace AulaRgbApp
             var page1 = new Panel { Dock = DockStyle.Fill, BackColor = BgDark };
             var page2 = new Panel { Dock = DockStyle.Fill, BackColor = BgDark, Visible = false };
             var page3 = new Panel { Dock = DockStyle.Fill, BackColor = BgDark, Visible = false };
-            var page4 = new Panel { Dock = DockStyle.Fill, BackColor = BgDark, Visible = false };
 
             BuildTabSolidAndAnim(page1);
             BuildTabPerKey(page2);
             BuildTabLivePreview(page3);
-            BuildTabAudioYoutube(page4);
 
-            pages.AddRange(new[] { page1, page2, page3, page4 });
-            contentHost.Controls.AddRange(new Control[] { page1, page2, page3, page4 });
+            pages.AddRange(new[] { page1, page2, page3 });
+            contentHost.Controls.AddRange(new Control[] { page1, page2, page3 });
 
             Controls.Add(contentHost);
             Controls.Add(navBar);
@@ -318,7 +432,11 @@ namespace AulaRgbApp
             Controls.Add(bottomBar);
 
             previewTimer = new Timer { Interval = 22 }; // ~45 FPS Live Preview
-            previewTimer.Tick += (s, e) => RefreshLivePreview();
+            previewTimer.Tick += (s, e) =>
+            {
+                if (Visible && WindowState != FormWindowState.Minimized)
+                    RefreshLivePreview();
+            };
             previewTimer.Start();
 
             mediaPollTimer = new Timer { Interval = 1500 };
@@ -328,7 +446,6 @@ namespace AulaRgbApp
 
         private void SwitchTab(int index)
         {
-            activeTabIndex = index;
             for (int i = 0; i < pages.Count; i++)
             {
                 pages[i].Visible = (i == index);
@@ -340,63 +457,156 @@ namespace AulaRgbApp
             }
         }
 
+        private bool IsSpectrumEqualizerSelected() => cbRustAnim != null && cbRustAnim.SelectedIndex == 11;
+
         private void BuildTabSolidAndAnim(Panel page)
         {
             var leftCard = MakeCard(new Point(22, 18), new Size(465, 480));
             var rightCard = MakeCard(new Point(505, 18), new Size(470, 480));
 
-            // Left Card: Color Picker & Modern RGB Sliders
-            leftCard.Controls.Add(MakeSectionLabel("CHỌN MÀU SẮC", new Point(22, 18)));
+            // -------- LEFT CARD: Solid / Gradient / Colorful + Color Sync (YouTube) --------
+            pnlLeftSolid = new Panel { Location = new Point(2, 2), Size = new Size(461, 476), BackColor = BgPanel };
+            pnlLeftSolid.Controls.Add(MakeSectionLabel("CHỌN MÀU SẮC", new Point(20, 14)));
+
+            btnModeSingle = MakeButton("1 Màu", Accent, 84, 28);
+            btnModeSingle.Location = new Point(20, 42);
+            btnModeSingle.Click += (s, e) => { if (chkColorSync != null) chkColorSync.Checked = false; SetColorMode(0); };
+
+            btnModeGradient = MakeButton("Gradient", BgCard, 92, 28);
+            btnModeGradient.Location = new Point(110, 42);
+            btnModeGradient.Click += (s, e) => { if (chkColorSync != null) chkColorSync.Checked = false; SetColorMode(1); };
+
+            chkColorSync = new CheckBox
+            {
+                Location = new Point(214, 45),
+                Size = new Size(228, 22),
+                Checked = false,
+                ForeColor = Color.FromArgb(130, 220, 255),
+                Font = new Font("Segoe UI Semibold", 9f),
+                Text = "Color Sync (YouTube)",
+                Cursor = Cursors.Hand
+            };
+            chkColorSync.CheckedChanged += (s, e) =>
+            {
+                lblNowPlaying.Visible = chkColorSync.Checked;
+                if (chkColorSync.Checked)
+                {
+                    lastMediaTitle = string.Empty;
+                    _ = PollMediaThumbnailAsync();
+                }
+            };
 
             pnlColorPreview = new RoundedPanel
             {
-                Location = new Point(22, 52),
-                Size = new Size(92, 54),
-                BackColor = Color.FromArgb(0, 180, 255),
-                CornerRadius = 10,
-                BorderColor = BorderSubtle
+                Location = new Point(20, 78),
+                Size = new Size(46, 44),
+                BackColor = solidColor1,
+                CornerRadius = 8,
+                BorderColor = Accent,
+                Cursor = Cursors.Hand
             };
+            pnlColorPreview.Click += (s, e) => SelectColorStopForEdit(1);
+
+            pnlColorGradBar = new GradientPreviewPanel
+            {
+                Location = new Point(72, 82),
+                Size = new Size(140, 36),
+                Color1 = solidColor1,
+                Color2 = solidColor2,
+                Visible = false
+            };
+
+            pnlColorStop2 = new RoundedPanel
+            {
+                Location = new Point(218, 78),
+                Size = new Size(46, 44),
+                BackColor = solidColor2,
+                CornerRadius = 8,
+                BorderColor = BorderSubtle,
+                Cursor = Cursors.Hand,
+                Visible = false
+            };
+            pnlColorStop2.Click += (s, e) => SelectColorStopForEdit(2);
 
             lblHex = new Label
             {
-                Location = new Point(128, 52),
+                Location = new Point(76, 80),
                 AutoSize = true,
-                Font = new Font("Consolas", 14f, FontStyle.Bold),
+                Font = new Font("Consolas", 13f, FontStyle.Bold),
                 Text = "#00B4FF"
             };
 
-            var btnPickDialog = MakeButton("Bảng màu...", BgCard, 118, 28);
-            btnPickDialog.Location = new Point(128, 80);
+            btnPickDialog = MakeButton("Bảng màu...", BgCard, 110, 28);
+            btnPickDialog.Location = new Point(332, 86);
             btnPickDialog.Click += (s, e) =>
             {
-                using (var dlg = new ColorDialog { Color = pnlColorPreview.BackColor, FullOpen = true })
+                if (activeColorMode == 2) SetColorMode(0);
+                var cur = (activeColorMode == 1 && activeStopEdit == 2) ? solidColor2 : solidColor1;
+                using (var dlg = new ColorDialog { Color = cur, FullOpen = true })
                 {
                     if (dlg.ShowDialog(this) == DialogResult.OK)
                         SetRgbSliders(dlg.Color);
                 }
             };
 
-            (slRed, lblRedVal) = AddSliderRow(leftCard, "Red (R)", 128, 0, 255, 0, Color.FromArgb(235, 95, 95));
-            (slGreen, lblGreenVal) = AddSliderRow(leftCard, "Green (G)", 186, 0, 255, 180, Color.FromArgb(75, 200, 130));
-            (slBlue, lblBlueVal) = AddSliderRow(leftCard, "Blue (B)", 244, 0, 255, 255, Color.FromArgb(95, 155, 255));
+            lblNowPlaying = new Label
+            {
+                Location = new Point(20, 126),
+                Size = new Size(421, 18),
+                ForeColor = Color.FromArgb(130, 220, 255),
+                Font = new Font("Segoe UI", 8.5f),
+                UseMnemonic = false,
+                Visible = false,
+                Text = "Đang chờ phát video/nhạc trên trình duyệt..."
+            };
+
+            pnlColorPickers = new Panel
+            {
+                Location = new Point(0, 144),
+                Size = new Size(461, 268),
+                BackColor = BgPanel
+            };
+
+            (slRed, lblRedVal) = AddSliderRow(pnlColorPickers, "Red (R)", 0, 0, 255, 0, Color.FromArgb(235, 95, 95));
+            (slGreen, lblGreenVal) = AddSliderRow(pnlColorPickers, "Green (G)", 54, 0, 255, 180, Color.FromArgb(75, 200, 130));
+            (slBlue, lblBlueVal) = AddSliderRow(pnlColorPickers, "Blue (B)", 108, 0, 255, 255, Color.FromArgb(95, 155, 255));
 
             EventHandler rgbChanged = (s, e) =>
             {
                 if (updatingSliders) return;
+                if (activeColorMode == 2) SetColorMode(0, applyLive: false);
                 var c = Color.FromArgb(slRed.Value, slGreen.Value, slBlue.Value);
-                pnlColorPreview.BackColor = c;
+                if (activeColorMode == 1 && activeStopEdit == 2)
+                {
+                    solidColor2 = c;
+                    pnlColorStop2.BackColor = c;
+                }
+                else
+                {
+                    solidColor1 = c;
+                    pnlColorPreview.BackColor = c;
+                }
+                pnlColorGradBar.Color1 = solidColor1;
+                pnlColorGradBar.Color2 = solidColor2;
+                pnlColorGradBar.Invalidate();
                 lblHex.Text = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
                 lblRedVal.Text = c.R.ToString();
                 lblGreenVal.Text = c.G.ToString();
                 lblBlueVal.Text = c.B.ToString();
                 activeBrushColor = c;
                 if (pnlBrushPreview != null) pnlBrushPreview.BackColor = c;
+
+                if ((DateTime.UtcNow - lastLiveApply).TotalMilliseconds >= 35)
+                {
+                    lastLiveApply = DateTime.UtcNow;
+                    ApplyColorLive();
+                }
             };
             slRed.ValueChanged += rgbChanged;
             slGreen.ValueChanged += rgbChanged;
             slBlue.ValueChanged += rgbChanged;
 
-            leftCard.Controls.Add(MakeMutedLabel("Màu nhanh:", new Point(22, 306)));
+            pnlColorPickers.Controls.Add(MakeMutedLabel("Màu nhanh:", new Point(20, 166)));
             Color[] presets =
             {
                 Color.Red, Color.OrangeRed, Color.Gold, Color.LimeGreen,
@@ -408,73 +618,224 @@ namespace AulaRgbApp
                 var sw = new ModernButton
                 {
                     Size = new Size(36, 28),
-                    Location = new Point(22 + (i % 5) * 44, 330 + (i / 5) * 34),
+                    Location = new Point(20 + (i % 5) * 44, 190 + (i / 5) * 34),
                     BaseColor = swColor,
                     CornerRadius = 6,
                     Text = swColor == Color.Black ? "Off" : "",
                     ForeColor = Color.Gray,
                     Font = new Font("Segoe UI", 7.5f)
                 };
-                sw.Click += (s, e) => SetRgbSliders(swColor);
-                leftCard.Controls.Add(sw);
+                sw.Click += (s, e) =>
+                {
+                    if (activeColorMode == 2) SetColorMode(0, applyLive: false);
+                    SetRgbSliders(swColor);
+                };
+                pnlColorPickers.Controls.Add(sw);
             }
 
-            var btnApplySolid = MakeButton("Áp dụng Màu Tĩnh", Accent, 421, 40);
-            btnApplySolid.Location = new Point(22, 418);
+            // Colorful quick button placed right next to quick swatches
+            var btnQuickColorful = new GradientPreviewPanel
+            {
+                Location = new Point(242, 190),
+                Size = new Size(108, 62),
+                IsRainbow = true,
+                LabelText = "Colorful",
+                Cursor = Cursors.Hand
+            };
+            btnQuickColorful.Click += (s, e) =>
+            {
+                if (chkColorSync != null) chkColorSync.Checked = false;
+                SetColorMode(2);
+            };
+            pnlColorPickers.Controls.Add(btnQuickColorful);
+
+            var btnApplySolid = MakeButton("Đặt Màu Tĩnh (Dừng Hiệu Ứng)", Accent, 421, 40);
+            btnApplySolid.Location = new Point(20, 418);
             btnApplySolid.Font = new Font("Segoe UI Semibold", 10f);
             btnApplySolid.Click += (s, e) =>
             {
                 SetPlayingState(false);
-                var c = pnlColorPreview.BackColor;
-                CheckResult(RustBridge.aula_set_solid_color(c.R, c.G, c.B), $"Đã đặt màu tĩnh #{c.R:X2}{c.G:X2}{c.B:X2}");
+                ApplyStaticColorNow();
             };
 
-            leftCard.Controls.AddRange(new Control[] { pnlColorPreview, lblHex, btnPickDialog, btnApplySolid });
+            pnlLeftSolid.Controls.AddRange(new Control[]
+            {
+                btnModeSingle, btnModeGradient, chkColorSync,
+                pnlColorPreview, pnlColorGradBar, pnlColorStop2, lblHex, btnPickDialog,
+                lblNowPlaying, pnlColorPickers, btnApplySolid
+            });
 
-            // Right Card: Rust Real-Time Animation Engine (Single Play/Pause Button)
+            leftCard.Controls.Add(pnlLeftSolid);
+
+            // -------- RIGHT CARD: HIỆU ỨNG ĐỘNG (RUST ENGINE) --------
             rightCard.Controls.Add(MakeSectionLabel("HIỆU ỨNG ĐỘNG (RUST ENGINE)", new Point(22, 18)));
-            rightCard.Controls.Add(MakeMutedLabel(
-                "Chạy trực tiếp trên luồng Rust (21 FPS Wired / 10 FPS 2.4GHz), giữ an toàn cho key-scan.",
-                new Point(22, 46), new Size(424, 36)));
-
-            rightCard.Controls.Add(MakeMutedLabel("Chọn hiệu ứng:", new Point(22, 94)));
-            cbRustAnim = new ComboBox
+            rightCard.Controls.Add(MakeMutedLabel("Chọn hiệu ứng:", new Point(22, 54)));
+            cbRustAnim = new ModernDropdown
             {
-                Location = new Point(22, 118),
-                Size = new Size(424, 30),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgCard,
-                ForeColor = TextPrimary
+                Location = new Point(22, 78),
+                Size = new Size(424, 34)
             };
-            cbRustAnim.Items.AddRange(new object[]
+            cbRustAnim.SetItems(new[]
             {
-                "1. Rainbow Wave (Sóng cầu vồng ngang)",
-                "2. Breathing (Nhịp thở theo màu đã chọn)",
-                "3. Spectrum Cycle (Đổi màu toàn bàn phím)",
-                "4. Diagonal Neon Wave (Sóng chéo Neon)",
-                "5. Center Pulse (Sóng tỏa từ giữa)"
+                "1. Wave (Sóng chạy 4 hướng)",
+                "2. Breathing (Nhịp thở)",
+                "3. Spectrum Cycle (Đổi màu toàn phím)",
+                "4. Diagonal Neon Wave (Sóng chéo)",
+                "5. Center Pulse (Tỏa từ giữa)",
+                "6. Twinkle (Sao lấp lánh)",
+                "7. Raindrops (Mưa rơi Matrix)",
+                "8. Scanner (Quét tia sáng)",
+                "9. Fire (Ngọn lửa bập bùng)",
+                "10. Aurora (Cực quang)",
+                "11. Police Strobe (Đỏ - Xanh)",
+                "12. Spectrum Equalizer (Audio Sync)",
+                "13. Snowfall (Tuyết rơi xếp lớp)"
             });
             cbRustAnim.SelectedIndex = 0;
-            cbRustAnim.SelectedIndexChanged += (s, e) => { if (isPlaying) StartCurrentAnimation(); };
 
-            (slBrightness, lblBriVal) = AddSliderRow(rightCard, "Độ sáng (%)", 172, 0, 100, 85, Accent);
+            // Normal Animation Sub-panel
+            pnlRightNormalAnim = new Panel
+            {
+                Location = new Point(2, 120),
+                Size = new Size(466, 280),
+                BackColor = BgPanel
+            };
+
+            pnlRightNormalAnim.Controls.Add(new Label
+            {
+                Text = "Hướng chạy LED:",
+                Location = new Point(20, 12),
+                AutoSize = true,
+                ForeColor = TextMuted
+            });
+            cbWaveDir = new ModernDropdown
+            {
+                Location = new Point(148, 6),
+                Size = new Size(296, 30)
+            };
+            cbWaveDir.SetItems(new[]
+            {
+                "Trái → Phải",
+                "Phải → Trái",
+                "Trên → Dưới",
+                "Dưới → Trên"
+            });
+            cbWaveDir.SelectedIndex = 0;
+            cbWaveDir.SelectedIndexChanged += (s, e) =>
+            {
+                if (isPlaying && !IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+            pnlRightNormalAnim.Controls.Add(cbWaveDir);
+
+            (slBrightness, lblBriVal) = AddSliderRow(pnlRightNormalAnim, "Độ sáng (%)", 56, 0, 100, 85, Accent);
             slBrightness.ValueChanged += (s, e) =>
             {
                 lblBriVal.Text = slBrightness.Value + "%";
-                if (isPlaying) StartCurrentAnimation();
+                ApplyColorLive();
             };
 
-            (slSpeed, lblSpdVal) = AddSliderRow(rightCard, "Tốc độ (1 - 10)", 236, 1, 10, 5, Accent);
+            (slSpeed, lblSpdVal) = AddSliderRow(pnlRightNormalAnim, "Tốc độ (1 - 10)", 122, 1, 10, 5, Accent);
             slSpeed.ValueChanged += (s, e) =>
             {
                 lblSpdVal.Text = slSpeed.Value.ToString();
+                if (isPlaying && !IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+
+            // Audio Sync / Spectrum Equalizer Sub-panel (only visible when Spectrum Equalizer is selected)
+            pnlRightAudioEq = new Panel
+            {
+                Location = new Point(2, 154),
+                Size = new Size(466, 246),
+                BackColor = BgPanel,
+                Visible = false
+            };
+
+            pnlRightAudioEq.Controls.Add(new Label
+            {
+                Text = "Kiểu sóng Audio:",
+                Location = new Point(20, 8),
+                AutoSize = true,
+                ForeColor = TextMuted
+            });
+            cbAudioStyle = new ModernDropdown
+            {
+                Location = new Point(148, 2),
+                Size = new Size(296, 30)
+            };
+            cbAudioStyle.SetItems(new[]
+            {
+                "Spectrum Equalizer (16-Band)",
+                "Gradient VU Meter",
+                "Gradient Center Pulse",
+                "Gradient Beat Wave"
+            });
+            cbAudioStyle.SelectedIndex = 0;
+            cbAudioStyle.SelectedIndexChanged += (s, e) =>
+            {
+                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+
+            pnlRightAudioEq.Controls.Add(new Label
+            {
+                Text = "Hướng màu Gradient:",
+                Location = new Point(20, 44),
+                AutoSize = true,
+                ForeColor = TextMuted
+            });
+            cbGradDir = new ModernDropdown
+            {
+                Location = new Point(148, 38),
+                Size = new Size(296, 30)
+            };
+            cbGradDir.SetItems(new[]
+            {
+                "Trái → Phải",
+                "Dưới → Trên",
+                "Từ giữa tỏa ra",
+                "Chéo (Trái dưới → Phải trên)"
+            });
+            cbGradDir.SelectedIndex = 0;
+            cbGradDir.SelectedIndexChanged += (s, e) =>
+            {
+                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+
+            (slAudioSens, lblAudioSensVal) = AddSliderRow(pnlRightAudioEq, "Độ nhạy Beat (1 - 10)", 76, 1, 10, 5, Accent);
+            slAudioSens.ValueChanged += (s, e) =>
+            {
+                lblAudioSensVal.Text = slAudioSens.Value.ToString();
+                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+
+            (slAudioBri, lblAudioBriVal) = AddSliderRow(pnlRightAudioEq, "Độ sáng (%)", 132, 0, 100, 90, Accent);
+            slAudioBri.ValueChanged += (s, e) =>
+            {
+                lblAudioBriVal.Text = slAudioBri.Value + "%";
+                if (isPlaying && IsSpectrumEqualizerSelected()) StartCurrentAnimation();
+            };
+
+            pnlRightAudioEq.Controls.Add(MakeMutedLabel("Mức âm thanh (Live Audio Level):", new Point(20, 192)));
+            audioMeter = new AudioMeterControl
+            {
+                Location = new Point(20, 214),
+                Size = new Size(424, 20),
+                Color1 = solidColor1,
+                Color2 = solidColor2
+            };
+
+            pnlRightAudioEq.Controls.AddRange(new Control[] { cbAudioStyle, cbGradDir, audioMeter });
+
+            cbRustAnim.SelectedIndexChanged += (s, e) =>
+            {
+                bool eqMode = IsSpectrumEqualizerSelected();
+                pnlRightNormalAnim.Visible = !eqMode;
+                pnlRightAudioEq.Visible = eqMode;
                 if (isPlaying) StartCurrentAnimation();
             };
 
-            btnPlayPause = MakeButton("▶  Play Hiệu Ứng", AccentGreen, 424, 46);
+            btnPlayPause = MakeButton("▶  Áp dụng / Chạy ngay", AccentGreen, 286, 46);
             btnPlayPause.Location = new Point(22, 412);
-            btnPlayPause.Font = new Font("Segoe UI Semibold", 10.5f);
+            btnPlayPause.Font = new Font("Segoe UI Semibold", 10.2f);
             btnPlayPause.Click += (s, e) =>
             {
                 if (isPlaying)
@@ -489,7 +850,21 @@ namespace AulaRgbApp
                 }
             };
 
-            rightCard.Controls.AddRange(new Control[] { cbRustAnim, btnPlayPause });
+            btnStopEffect = MakeButton("■  Ngắt", Color.FromArgb(185, 62, 68), 126, 46);
+            btnStopEffect.Location = new Point(320, 412);
+            btnStopEffect.Font = new Font("Segoe UI Semibold", 10.2f);
+            btnStopEffect.Click += (s, e) =>
+            {
+                RustBridge.aula_stop_animation();
+                SetPlayingState(false);
+                if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
+                    RustBridge.aula_set_solid_color(0, 0, 0);
+                activeRunMode = "none";
+                SaveSettings();
+                SetInfo("Đã ngắt hiệu ứng và tắt LED.");
+            };
+
+            rightCard.Controls.AddRange(new Control[] { cbRustAnim, pnlRightNormalAnim, pnlRightAudioEq, btnPlayPause, btnStopEffect });
 
             page.Controls.Add(leftCard);
             page.Controls.Add(rightCard);
@@ -497,83 +872,193 @@ namespace AulaRgbApp
 
         private void StartCurrentAnimation()
         {
+            if (IsSpectrumEqualizerSelected())
+            {
+                byte[] styleMap = { 4, 1, 2, 3 };
+                int sIdx = Math.Max(0, Math.Min(3, cbAudioStyle.SelectedIndex));
+                byte style = styleMap[sIdx];
+                byte gradDir = (byte)Math.Max(0, cbGradDir.SelectedIndex);
+                int res = RustBridge.aula_start_audio_gradient(
+                    style,
+                    gradDir,
+                    activeColorMode,
+                    (byte)slAudioSens.Value,
+                    (byte)slAudioBri.Value,
+                    solidColor1.R, solidColor1.G, solidColor1.B,
+                    solidColor2.R, solidColor2.G, solidColor2.B
+                );
+                if (res == 0)
+                {
+                    SetPlayingState(true);
+                    activeRunMode = "effect";
+                    SaveSettings();
+                    SetInfo($"Đang phát: {cbAudioStyle.SelectedItem} ({cbGradDir.SelectedItem})");
+                }
+                else
+                {
+                    SetPlayingState(false);
+                    CheckResult(res, string.Empty);
+                }
+                return;
+            }
+
             byte animId = (byte)(cbRustAnim.SelectedIndex + 1);
-            var c = pnlColorPreview.BackColor;
-            int res = RustBridge.aula_start_animation(animId, (byte)slSpeed.Value, (byte)slBrightness.Value, c.R, c.G, c.B);
-            if (res == 0)
+            byte waveDir = (byte)Math.Max(0, cbWaveDir.SelectedIndex);
+            int animRes = RustBridge.aula_start_effect_ex(
+                animId,
+                activeColorMode,
+                waveDir,
+                (byte)slSpeed.Value,
+                (byte)slBrightness.Value,
+                solidColor1.R, solidColor1.G, solidColor1.B,
+                solidColor2.R, solidColor2.G, solidColor2.B
+            );
+            if (animRes == 0)
             {
                 SetPlayingState(true);
+                activeRunMode = "effect";
+                SaveSettings();
                 SetInfo($"Đang phát: {cbRustAnim.SelectedItem}");
             }
             else
             {
                 SetPlayingState(false);
-                CheckResult(res, string.Empty);
+                CheckResult(animRes, string.Empty);
             }
+        }
+
+        private void SetColorMode(byte mode, bool applyLive = true)
+        {
+            activeColorMode = mode;
+            btnModeSingle.BaseColor = mode == 0 ? Accent : BgCard;
+            btnModeGradient.BaseColor = mode == 1 ? Accent : BgCard;
+            btnModeSingle.Invalidate();
+            btnModeGradient.Invalidate();
+
+            bool isColorful = (mode == 2);
+            pnlColorPreview.Visible = !isColorful;
+            pnlColorStop2.Visible = (mode == 1);
+
+            if (isColorful)
+            {
+                pnlColorGradBar.IsRainbow = true;
+                pnlColorGradBar.Visible = true;
+                pnlColorGradBar.Location = new Point(20, 82);
+                pnlColorGradBar.Size = new Size(300, 36);
+                lblHex.Visible = false;
+            }
+            else
+            {
+                pnlColorGradBar.IsRainbow = false;
+                pnlColorGradBar.Color1 = solidColor1;
+                pnlColorGradBar.Color2 = solidColor2;
+                pnlColorGradBar.Visible = (mode == 1);
+                pnlColorGradBar.Location = new Point(72, 82);
+                pnlColorGradBar.Size = new Size(140, 36);
+                lblHex.Visible = (mode == 0);
+                lblHex.Location = new Point(76, 80);
+                var cur = (mode == 1 && activeStopEdit == 2) ? solidColor2 : solidColor1;
+                lblHex.Text = $"#{cur.R:X2}{cur.G:X2}{cur.B:X2}";
+            }
+            if (audioMeter != null)
+            {
+                audioMeter.Color1 = isColorful ? Color.Magenta : solidColor1;
+                audioMeter.Color2 = isColorful ? Color.Cyan : solidColor2;
+                audioMeter.Invalidate();
+            }
+            pnlColorGradBar.Invalidate();
+            if (applyLive) ApplyColorLive();
+        }
+
+        private void SelectColorStopForEdit(int stop)
+        {
+            activeStopEdit = stop;
+            ((RoundedPanel)pnlColorPreview).BorderColor = stop == 1 ? Accent : BorderSubtle;
+            ((RoundedPanel)pnlColorStop2).BorderColor = stop == 2 ? Accent : BorderSubtle;
+            pnlColorPreview.Invalidate();
+            pnlColorStop2.Invalidate();
+            SetRgbSliders(stop == 2 ? solidColor2 : solidColor1, applyLive: false);
+        }
+
+        private void ApplyColorLive()
+        {
+            if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
+            if (isPlaying)
+            {
+                StartCurrentAnimation();
+            }
+            else if (!IsSpectrumEqualizerSelected())
+            {
+                ApplyStaticColorNow();
+            }
+        }
+
+        private void ApplyStaticColorNow()
+        {
+            int bri = slBrightness != null ? slBrightness.Value : 100;
+            int res = RustBridge.aula_set_static_ex(
+                activeColorMode,
+                (byte)bri,
+                solidColor1.R, solidColor1.G, solidColor1.B,
+                solidColor2.R, solidColor2.G, solidColor2.B
+            );
+            if (res == 0)
+            {
+                activeRunMode = "static";
+                SaveSettings();
+            }
+            string label = activeColorMode == 0
+                ? $"#{solidColor1.R:X2}{solidColor1.G:X2}{solidColor1.B:X2}"
+                : (activeColorMode == 1 ? "Gradient" : "Colorful");
+            CheckResult(res, $"Đã áp dụng màu: {label}");
         }
 
         private void SetPlayingState(bool playing)
         {
             isPlaying = playing;
-            if (playing) isAudioPlaying = false;
-            if (btnPlayPause != null)
-            {
-                if (playing)
-                {
-                    btnPlayPause.Text = "⏸  Pause Hiệu Ứng";
-                    btnPlayPause.BaseColor = AccentPause;
-                }
-                else
-                {
-                    btnPlayPause.Text = "▶  Play Hiệu Ứng";
-                    btnPlayPause.BaseColor = AccentGreen;
-                }
-                btnPlayPause.Invalidate();
-            }
-            UpdateAudioPlayButton();
-        }
-
-        private void SetAudioPlayingState(bool playing)
-        {
-            isAudioPlaying = playing;
+            if (btnPlayPause == null) return;
             if (playing)
             {
-                isPlaying = false;
-                if (btnPlayPause != null)
-                {
-                    btnPlayPause.Text = "▶  Play Hiệu Ứng";
-                    btnPlayPause.BaseColor = AccentGreen;
-                    btnPlayPause.Invalidate();
-                }
-            }
-            UpdateAudioPlayButton();
-        }
-
-        private void UpdateAudioPlayButton()
-        {
-            if (btnAudioPlayPause == null) return;
-            if (isAudioPlaying)
-            {
-                btnAudioPlayPause.Text = "⏸  Pause Audio Sync";
-                btnAudioPlayPause.BaseColor = AccentPause;
+                btnPlayPause.Text = "⏸  Pause Hiệu Ứng";
+                btnPlayPause.BaseColor = AccentPause;
             }
             else
             {
-                btnAudioPlayPause.Text = "▶  Play Audio Sync";
-                btnAudioPlayPause.BaseColor = AccentGreen;
+                btnPlayPause.Text = "▶  Áp dụng / Chạy ngay";
+                btnPlayPause.BaseColor = AccentGreen;
             }
-            btnAudioPlayPause.Invalidate();
+            btnPlayPause.Invalidate();
         }
 
         private void BuildTabPerKey(Panel page)
         {
-            var topTools = MakeCard(new Point(22, 18), new Size(954, 58));
+            var topTools = MakeCard(new Point(22, 16), new Size(954, 88));
 
-            topTools.Controls.Add(MakeMutedLabel("Màu cọ vẽ:", new Point(16, 19)));
+            cbActiveLayer = new ModernDropdown
+            {
+                Location = new Point(14, 11),
+                Size = new Size(146, 30)
+            };
+            cbActiveLayer.SetItems(new[]
+            {
+                "Lớp 1 (Ưu tiên)",
+                "Lớp 2",
+                "Lớp 3",
+                "Lớp 4 (Nền)"
+            });
+            cbActiveLayer.SelectedIndex = 0;
+            cbActiveLayer.SelectedIndexChanged += (s, e) =>
+            {
+                activeLayer = Math.Max(0, cbActiveLayer.SelectedIndex);
+                SyncLayerControlsFromState();
+                RefreshLayerKeyVisuals();
+            };
+
+            topTools.Controls.Add(MakeMutedLabel("Cọ:", new Point(168, 17)));
             pnlBrushPreview = new RoundedPanel
             {
-                Location = new Point(96, 14),
-                Size = new Size(34, 28),
+                Location = new Point(194, 11),
+                Size = new Size(32, 30),
                 BackColor = activeBrushColor,
                 CornerRadius = 6,
                 BorderColor = BorderSubtle,
@@ -581,46 +1066,212 @@ namespace AulaRgbApp
             };
             pnlBrushPreview.Click += (s, e) => PickBrushColor();
 
-            var btnPickBrush = MakeButton("Đổi màu cọ", BgCard, 102, 30);
-            btnPickBrush.Location = new Point(140, 13);
-            btnPickBrush.Click += (s, e) => PickBrushColor();
-
-            var btnFillAll = MakeButton("Tô tất cả", BgCard, 96, 30);
-            btnFillAll.Location = new Point(250, 13);
+            var btnFillAll = MakeButton("Tô lớp", BgCard, 70, 30);
+            btnFillAll.Location = new Point(234, 11);
             btnFillAll.Click += (s, e) =>
             {
                 foreach (var kb in keyButtons)
-                {
-                    perKeyColors[kb.LedIndex] = activeBrushColor;
-                    kb.KeyColor = activeBrushColor;
-                }
+                    layerColors[activeLayer, kb.LedIndex] = activeBrushColor;
+                RefreshLayerKeyVisuals();
             };
 
-            var btnClearAll = MakeButton("Tắt hết LED", BgCard, 102, 30);
-            btnClearAll.Location = new Point(354, 13);
+            var btnClearAll = MakeButton("Xóa lớp", BgCard, 74, 30);
+            btnClearAll.Location = new Point(310, 11);
             btnClearAll.Click += (s, e) =>
             {
-                foreach (var kb in keyButtons)
-                {
-                    perKeyColors[kb.LedIndex] = Color.Black;
-                    kb.KeyColor = Color.Black;
-                }
+                for (int i = 0; i < 96; i++)
+                    layerColors[activeLayer, i] = Color.Black;
+                RefreshLayerKeyVisuals();
             };
 
-            var btnSendPerKey = MakeButton("Gửi Layout lên Bàn Phím", Accent, 196, 32);
-            btnSendPerKey.Location = new Point(740, 12);
+            cbKeyLayout = new ModernDropdown
+            {
+                Location = new Point(392, 11),
+                Size = new Size(192, 30)
+            };
+            cbKeyLayout.SetItems(new[]
+            {
+                "Layout: 75% ANSI + Knob",
+                "Layout: 65% Compact",
+                "Layout: 60% Standard",
+                "Layout: TKL 80%"
+            });
+            cbKeyLayout.SelectedIndex = 0;
+            cbKeyLayout.SelectedIndexChanged += (s, e) =>
+            {
+                activeLayoutIndex = Math.Max(0, cbKeyLayout.SelectedIndex);
+                RebuildAllKeyboards();
+            };
+
+            var btnSendPerKey = MakeButton("▶  Áp dụng / Chạy", AccentGreen, 164, 32);
+            btnSendPerKey.Location = new Point(668, 10);
             btnSendPerKey.Font = new Font("Segoe UI Semibold", 9.5f);
             btnSendPerKey.Click += (s, e) => SendPerKeyColors();
 
-            topTools.Controls.AddRange(new Control[] { pnlBrushPreview, btnPickBrush, btnFillAll, btnClearAll, btnSendPerKey });
+            var btnStopPerKey = MakeButton("■  Ngắt", Color.FromArgb(185, 62, 68), 96, 32);
+            btnStopPerKey.Location = new Point(840, 10);
+            btnStopPerKey.Font = new Font("Segoe UI Semibold", 9.5f);
+            btnStopPerKey.Click += (s, e) =>
+            {
+                RustBridge.aula_stop_animation();
+                SetPlayingState(false);
+                if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
+                    RustBridge.aula_set_solid_color(0, 0, 0);
+                SetInfo("Đã ngắt hiệu ứng Per-Key.");
+            };
 
-            var kbBoard = MakeCard(new Point(22, 90), new Size(954, 405));
-            kbBoard.Controls.Add(MakeMutedLabel("Click từng phím để tô màu (Layout 75%):", new Point(18, 14)));
+            // Row 2: Per-Layer Effect + Per-Layer Motion + Speed
+            topTools.Controls.Add(MakeMutedLabel("Hiệu ứng:", new Point(14, 54)));
+            cbLayerEffect = new ModernDropdown
+            {
+                Location = new Point(84, 48),
+                Size = new Size(176, 30)
+            };
+            cbLayerEffect.SetItems(new[]
+            {
+                "Đứng yên",
+                "Breath (Fade In/Out)",
+                "Fade In (Sáng dần)",
+                "Fade Out (Tắt dần)",
+                "Nhấp nháy (Blink)",
+                "Rainbow (Cầu vồng)",
+                "Twinkle (Lấp lánh)",
+                "Strobe (Chớp nhanh)",
+                "Heartbeat (Nhịp tim)",
+                "Glitch (Nhiễu Cyber)"
+            });
+            cbLayerEffect.SelectedIndex = 0;
+            cbLayerEffect.SelectedIndexChanged += (s, e) =>
+            {
+                if (!syncingLayerUi) layerEffects[activeLayer] = (byte)Math.Max(0, cbLayerEffect.SelectedIndex);
+            };
 
-            Build75PercentKeyboard(kbBoard, 24, 44, keyButtons, true);
+            topTools.Controls.Add(MakeMutedLabel("Chuyển động:", new Point(270, 54)));
+            cbLayerMotion = new ModernDropdown
+            {
+                Location = new Point(366, 48),
+                Size = new Size(192, 30)
+            };
+            cbLayerMotion.SetItems(new[]
+            {
+                "Đứng yên tại chỗ",
+                "Chạy: Trái → Phải",
+                "Chạy: Phải → Trái",
+                "Chạy: Trên → Dưới",
+                "Chạy: Dưới → Trên",
+                "Scanner (Quét vệt sáng)",
+                "Ping-Pong (Dội 2 đầu)",
+                "Đổ mưa (Rơi theo cột)"
+            });
+            cbLayerMotion.SelectedIndex = 0;
+            cbLayerMotion.SelectedIndexChanged += (s, e) =>
+            {
+                if (!syncingLayerUi) layerMotions[activeLayer] = (byte)Math.Max(0, cbLayerMotion.SelectedIndex);
+            };
+
+            topTools.Controls.Add(MakeMutedLabel("Tốc độ:", new Point(568, 54)));
+            lblPerKeySpdVal = new Label
+            {
+                Text = "5",
+                Location = new Point(774, 54),
+                Size = new Size(28, 20),
+                TextAlign = ContentAlignment.MiddleRight,
+                ForeColor = Accent,
+                Font = new Font("Consolas", 10f, FontStyle.Bold)
+            };
+            slPerKeySpeed = new ModernSlider
+            {
+                Location = new Point(622, 51),
+                Size = new Size(150, 24),
+                Minimum = 1,
+                Maximum = 10,
+                Value = 5,
+                AccentColor = Accent
+            };
+            slPerKeySpeed.ValueChanged += (s, e) =>
+            {
+                lblPerKeySpdVal.Text = slPerKeySpeed.Value.ToString();
+                if (!syncingLayerUi) layerSpeeds[activeLayer] = (byte)slPerKeySpeed.Value;
+            };
+
+            topTools.Controls.Add(MakeMutedLabel("Chuột phải: xóa phím", new Point(810, 54)));
+
+            topTools.Controls.AddRange(new Control[]
+            {
+                cbActiveLayer, pnlBrushPreview, btnFillAll, btnClearAll, cbKeyLayout,
+                btnSendPerKey, btnStopPerKey, cbLayerEffect, cbLayerMotion, slPerKeySpeed, lblPerKeySpdVal
+            });
+
+            kbBoardHost = MakeCard(new Point(22, 114), new Size(954, 381));
+            BuildKeyboardForLayout(kbBoardHost, 24, 24, keyButtons, true, activeLayoutIndex);
+            RefreshLayerKeyVisuals();
 
             page.Controls.Add(topTools);
-            page.Controls.Add(kbBoard);
+            page.Controls.Add(kbBoardHost);
+        }
+
+        private void SyncLayerControlsFromState()
+        {
+            syncingLayerUi = true;
+            cbLayerEffect.SelectedIndex = layerEffects[activeLayer];
+            cbLayerMotion.SelectedIndex = layerMotions[activeLayer];
+            slPerKeySpeed.Value = layerSpeeds[activeLayer];
+            lblPerKeySpdVal.Text = layerSpeeds[activeLayer].ToString();
+            syncingLayerUi = false;
+        }
+
+        private void RefreshLayerKeyVisuals()
+        {
+            foreach (var kb in keyButtons)
+            {
+                int idx = kb.LedIndex;
+                Color curCol = layerColors[activeLayer, idx];
+                if (curCol != Color.Black)
+                {
+                    kb.KeyColor = curCol;
+                    kb.LayerBadge = $"L{activeLayer + 1}";
+                    kb.IsDimmedOtherLayer = false;
+                }
+                else
+                {
+                    // Show highest-priority other layer owning this key (dimmed) so user avoids conflicts
+                    int owner = -1;
+                    for (int l = 0; l < LayerCount; l++)
+                    {
+                        if (layerColors[l, idx] != Color.Black) { owner = l; break; }
+                    }
+                    if (owner >= 0)
+                    {
+                        Color oc = layerColors[owner, idx];
+                        kb.KeyColor = Color.FromArgb(oc.R / 2, oc.G / 2, oc.B / 2);
+                        kb.LayerBadge = $"L{owner + 1}";
+                        kb.IsDimmedOtherLayer = true;
+                    }
+                    else
+                    {
+                        kb.KeyColor = Color.Black;
+                        kb.LayerBadge = string.Empty;
+                        kb.IsDimmedOtherLayer = false;
+                    }
+                }
+            }
+        }
+
+        private void RebuildAllKeyboards()
+        {
+            if (kbBoardHost != null)
+            {
+                kbBoardHost.Controls.Clear();
+                keyButtons.Clear();
+                BuildKeyboardForLayout(kbBoardHost, 24, 24, keyButtons, true, activeLayoutIndex);
+                RefreshLayerKeyVisuals();
+            }
+            if (previewBoardHost != null)
+            {
+                previewBoardHost.Controls.Clear();
+                previewKeys.Clear();
+                BuildKeyboardForLayout(previewBoardHost, 24, 64, previewKeys, false, activeLayoutIndex);
+            }
         }
 
         private void PickBrushColor()
@@ -637,372 +1288,19 @@ namespace AulaRgbApp
 
         private void BuildTabLivePreview(Panel page)
         {
-            var topInfo = MakeCard(new Point(22, 18), new Size(954, 74));
-            topInfo.Controls.Add(MakeSectionLabel("MÔ PHỎNG BÀN PHÍM + GÓI TIN RUST (RAM-ONLY)", new Point(18, 12)));
-            lblPacketHex = new Label
-            {
-                Location = new Point(18, 40),
-                Size = new Size(915, 24),
-                Font = new Font("Consolas", 9f),
-                ForeColor = Color.FromArgb(130, 220, 255),
-                UseMnemonic = false,
-                Text = "Chưa có dữ liệu packet. Hãy bật 'Giả Lập (Mock)' và chọn màu hoặc bấm Play ở Tab 1."
-            };
-            topInfo.Controls.Add(lblPacketHex);
-
-            var previewBoard = MakeCard(new Point(22, 106), new Size(954, 389));
-            previewBoard.Controls.Add(MakeMutedLabel("Hiển thị trực tiếp trạng thái LED RGB do Rust Backend xuất ra (45 FPS Preview / 22 FPS Wired Safe):", new Point(18, 14)));
-            Build75PercentKeyboard(previewBoard, 24, 44, previewKeys, false);
-
-            page.Controls.Add(topInfo);
-            page.Controls.Add(previewBoard);
-        }
-
-        private void BuildTabAudioYoutube(Panel page)
-        {
-            var leftCard = MakeCard(new Point(22, 18), new Size(465, 480));
-            var rightCard = MakeCard(new Point(505, 18), new Size(470, 480));
-
-            // Left Card: YouTube Thumbnail Gradient Extractor
-            leftCard.Controls.Add(MakeSectionLabel("TỰ ĐỘNG LẤY THUMBNAIL ĐANG PHÁT", new Point(22, 18)));
-
-            chkAutoMediaSync = new CheckBox
-            {
-                Location = new Point(22, 46),
-                Size = new Size(420, 22),
-                Checked = true,
-                ForeColor = TextPrimary,
-                Text = "Tự động bắt Thumbnail YouTube / Trình duyệt (Windows SMTC)"
-            };
-
-            lblNowPlaying = new Label
-            {
-                Location = new Point(22, 72),
-                Size = new Size(420, 20),
-                ForeColor = Color.FromArgb(130, 220, 255),
-                UseMnemonic = false,
-                Text = "Đang chờ phát video/nhạc trên trình duyệt..."
-            };
-
-            txtYoutubeUrl = new TextBox
-            {
-                Location = new Point(22, 98),
-                Size = new Size(276, 28),
-                BackColor = BgCard,
-                ForeColor = TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Segoe UI", 9.2f),
-                Text = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
-            };
-
-            var btnFetchYt = MakeButton("Lấy URL", Accent, 72, 28);
-            btnFetchYt.Location = new Point(304, 98);
-            btnFetchYt.Click += (s, e) => FetchYoutubeThumbnailColors();
-
-            var btnPickImg = MakeButton("Ảnh...", BgCard, 62, 28);
-            btnPickImg.Location = new Point(382, 98);
-            btnPickImg.Click += (s, e) => PickLocalImageColors();
-
-            picThumbnail = new PictureBox
-            {
-                Location = new Point(22, 136),
-                Size = new Size(420, 205),
-                BackColor = BgDark,
-                SizeMode = PictureBoxSizeMode.Zoom,
-                BorderStyle = BorderStyle.FixedSingle
-            };
-
-            leftCard.Controls.Add(MakeMutedLabel("Dải Gradient trích xuất (Click vào ô màu để chỉnh tay):", new Point(22, 352)));
-
-            pnlGradStop1 = new RoundedPanel
-            {
-                Location = new Point(22, 378),
-                Size = new Size(42, 36),
-                BackColor = gradColor1,
-                CornerRadius = 6,
-                BorderColor = BorderSubtle,
-                Cursor = Cursors.Hand
-            };
-            pnlGradStop1.Click += (s, e) => PickGradientStop(1);
-
-            pnlGradientBar = new GradientPreviewPanel
-            {
-                Location = new Point(72, 378),
-                Size = new Size(320, 36),
-                Color1 = gradColor1,
-                Color2 = gradColor2
-            };
-
-            pnlGradStop2 = new RoundedPanel
-            {
-                Location = new Point(400, 378),
-                Size = new Size(42, 36),
-                BackColor = gradColor2,
-                CornerRadius = 6,
-                BorderColor = BorderSubtle,
-                Cursor = Cursors.Hand
-            };
-            pnlGradStop2.Click += (s, e) => PickGradientStop(2);
-
-            lblGradHex1 = new Label
-            {
-                Location = new Point(22, 422),
-                AutoSize = true,
-                Font = new Font("Consolas", 9.5f, FontStyle.Bold),
-                ForeColor = TextMuted,
-                Text = $"Stop 1: #{gradColor1.R:X2}{gradColor1.G:X2}{gradColor1.B:X2}"
-            };
-
-            lblGradHex2 = new Label
-            {
-                Location = new Point(310, 422),
-                Size = new Size(132, 20),
-                TextAlign = ContentAlignment.MiddleRight,
-                Font = new Font("Consolas", 9.5f, FontStyle.Bold),
-                ForeColor = TextMuted,
-                Text = $"Stop 2: #{gradColor2.R:X2}{gradColor2.G:X2}{gradColor2.B:X2}"
-            };
-
-            leftCard.Controls.AddRange(new Control[]
-            {
-                chkAutoMediaSync, lblNowPlaying,
-                txtYoutubeUrl, btnFetchYt, btnPickImg, picThumbnail,
-                pnlGradStop1, pnlGradientBar, pnlGradStop2, lblGradHex1, lblGradHex2
-            });
-
-            // Right Card: WASAPI Audio Sync
-            rightCard.Controls.Add(MakeSectionLabel("AUDIO SYNC (WASAPI LOOPBACK)", new Point(22, 18)));
-            rightCard.Controls.Add(MakeMutedLabel(
-                "Bắt trực tiếp âm thanh hệ thống (nhạc YouTube, Spotify, game...) từ Rust và nháy LED theo nhịp Bass + dải màu Gradient.",
-                new Point(22, 46), new Size(424, 38)));
-
-            rightCard.Controls.Add(MakeMutedLabel("Kiểu hiệu ứng Audio Gradient:", new Point(22, 94)));
-            cbAudioStyle = new ComboBox
-            {
-                Location = new Point(22, 118),
-                Size = new Size(424, 30),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgCard,
-                ForeColor = TextPrimary
-            };
-            cbAudioStyle.Items.AddRange(new object[]
-            {
-                "1. Gradient VU Meter",
-                "2. Gradient Center Pulse",
-                "3. Gradient Beat Wave",
-                "4. Spectrum Equalizer"
-            });
-            cbAudioStyle.SelectedIndex = 3;
-
-            pnlEqDirection = new Panel
-            {
-                Location = new Point(22, 154),
-                Size = new Size(424, 34),
-                BackColor = Color.Transparent,
-                Visible = true
-            };
-            pnlEqDirection.Controls.Add(new Label
-            {
-                Text = "Hướng màu Gradient:",
-                Location = new Point(0, 7),
-                AutoSize = true,
-                ForeColor = TextMuted
-            });
-            cbGradDir = new ComboBox
-            {
-                Location = new Point(150, 3),
-                Size = new Size(274, 28),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = BgCard,
-                ForeColor = TextPrimary
-            };
-            cbGradDir.Items.AddRange(new object[]
-            {
-                "Trái → Phải",
-                "Dưới → Trên",
-                "Từ giữa tỏa ra",
-                "Chéo (Trái dưới → Phải trên)"
-            });
-            cbGradDir.SelectedIndex = 0;
-            cbGradDir.SelectedIndexChanged += (s, e) => { if (isAudioPlaying) StartCurrentAudioSync(); };
-            pnlEqDirection.Controls.Add(cbGradDir);
-
-            cbAudioStyle.SelectedIndexChanged += (s, e) =>
-            {
-                pnlEqDirection.Visible = (cbAudioStyle.SelectedIndex == 3);
-                if (isAudioPlaying) StartCurrentAudioSync();
-            };
-
-            (slAudioSens, lblAudioSensVal) = AddSliderRow(rightCard, "Độ nhạy Beat (1 - 10)", 196, 1, 10, 5, Accent);
-            slAudioSens.ValueChanged += (s, e) =>
-            {
-                lblAudioSensVal.Text = slAudioSens.Value.ToString();
-                if (isAudioPlaying) StartCurrentAudioSync();
-            };
-
-            (slAudioBri, lblAudioBriVal) = AddSliderRow(rightCard, "Độ sáng (%)", 256, 0, 100, 90, Accent);
-            slAudioBri.ValueChanged += (s, e) =>
-            {
-                lblAudioBriVal.Text = slAudioBri.Value + "%";
-                if (isAudioPlaying) StartCurrentAudioSync();
-            };
-
-            rightCard.Controls.Add(MakeMutedLabel("Mức âm thanh (Live Audio Level):", new Point(22, 320)));
-            audioMeter = new AudioMeterControl
-            {
-                Location = new Point(22, 346),
-                Size = new Size(424, 22),
-                Color1 = gradColor1,
-                Color2 = gradColor2
-            };
-
-            btnAudioPlayPause = MakeButton("▶  Play Audio Sync", AccentGreen, 424, 46);
-            btnAudioPlayPause.Location = new Point(22, 412);
-            btnAudioPlayPause.Font = new Font("Segoe UI Semibold", 10.5f);
-            btnAudioPlayPause.Click += (s, e) =>
-            {
-                if (isAudioPlaying)
-                {
-                    RustBridge.aula_stop_animation();
-                    SetAudioPlayingState(false);
-                    SetInfo("Đã tạm dừng Audio Sync.");
-                }
-                else
-                {
-                    StartCurrentAudioSync();
-                }
-            };
-
-            rightCard.Controls.AddRange(new Control[] { cbAudioStyle, pnlEqDirection, audioMeter, btnAudioPlayPause });
-
-            page.Controls.Add(leftCard);
-            page.Controls.Add(rightCard);
-        }
-
-        private void StartCurrentAudioSync()
-        {
-            byte style = (byte)(cbAudioStyle.SelectedIndex + 1);
-            byte gradDir = (byte)Math.Max(0, cbGradDir.SelectedIndex);
-            int res = RustBridge.aula_start_audio_gradient(
-                style,
-                gradDir,
-                (byte)slAudioSens.Value,
-                (byte)slAudioBri.Value,
-                gradColor1.R, gradColor1.G, gradColor1.B,
-                gradColor2.R, gradColor2.G, gradColor2.B
-            );
-            if (res == 0)
-            {
-                SetAudioPlayingState(true);
-                SetInfo($"Đang chạy Audio + YouTube Gradient Sync ({cbAudioStyle.SelectedItem})");
-            }
-            else
-            {
-                SetAudioPlayingState(false);
-                CheckResult(res, string.Empty);
-            }
-        }
-
-        private void PickGradientStop(int stopIndex)
-        {
-            var initial = stopIndex == 1 ? gradColor1 : gradColor2;
-            using (var dlg = new ColorDialog { Color = initial, FullOpen = true })
-            {
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    if (stopIndex == 1) ApplyGradientColors(dlg.Color, gradColor2);
-                    else ApplyGradientColors(gradColor1, dlg.Color);
-                }
-            }
+            previewBoardHost = MakeCard(new Point(22, 18), new Size(954, 477));
+            BuildKeyboardForLayout(previewBoardHost, 24, 64, previewKeys, false, activeLayoutIndex);
+            page.Controls.Add(previewBoardHost);
         }
 
         private void ApplyGradientColors(Color c1, Color c2)
         {
-            gradColor1 = c1;
-            gradColor2 = c2;
-            pnlGradStop1.BackColor = c1;
-            pnlGradStop2.BackColor = c2;
-            pnlGradientBar.Color1 = c1;
-            pnlGradientBar.Color2 = c2;
-            pnlGradientBar.Invalidate();
-            if (audioMeter != null)
-            {
-                audioMeter.Color1 = c1;
-                audioMeter.Color2 = c2;
-                audioMeter.Invalidate();
-            }
-            lblGradHex1.Text = $"Stop 1: #{c1.R:X2}{c1.G:X2}{c1.B:X2}";
-            lblGradHex2.Text = $"Stop 2: #{c2.R:X2}{c2.G:X2}{c2.B:X2}";
-            if (isAudioPlaying) StartCurrentAudioSync();
-        }
-
-        private void FetchYoutubeThumbnailColors()
-        {
-            string input = txtYoutubeUrl.Text.Trim();
-            string videoId = ExtractYoutubeVideoId(input);
-            if (string.IsNullOrEmpty(videoId))
-            {
-                SetError("Link hoặc Video ID YouTube không hợp lệ.");
-                return;
-            }
-
-            try
-            {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-                string url = $"https://i.ytimg.com/vi/{videoId}/hqdefault.jpg";
-                using (var wc = new WebClient())
-                {
-                    byte[] bytes = wc.DownloadData(url);
-                    using (var ms = new MemoryStream(bytes))
-                    using (var rawBmp = new Bitmap(ms))
-                    using (var bmp = CropThumbnailBorders(rawBmp))
-                    {
-                        var clone = new Bitmap(bmp);
-                        picThumbnail.Image?.Dispose();
-                        picThumbnail.Image = clone;
-                        var (c1, c2) = ExtractGradientFromBitmap(bmp);
-                        ApplyGradientColors(c1, c2);
-                        SetInfo($"Đã trích xuất màu Gradient từ YouTube thumbnail ({videoId}).");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                SetError("Không tải được thumbnail YouTube: " + ex.Message);
-            }
-        }
-
-        private void PickLocalImageColors()
-        {
-            using (var dlg = new OpenFileDialog
-            {
-                Filter = "Image Files|*.jpg;*.jpeg;*.png;*.bmp;*.webp",
-                Title = "Chọn ảnh để trích xuất màu Gradient"
-            })
-            {
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    using (var bmp = new Bitmap(dlg.FileName))
-                    {
-                        var clone = new Bitmap(bmp);
-                        picThumbnail.Image?.Dispose();
-                        picThumbnail.Image = clone;
-                        var (c1, c2) = ExtractGradientFromBitmap(bmp);
-                        ApplyGradientColors(c1, c2);
-                        SetInfo("Đã trích xuất màu Gradient từ ảnh.");
-                    }
-                }
-            }
-        }
-
-        private static string ExtractYoutubeVideoId(string input)
-        {
-            if (string.IsNullOrWhiteSpace(input)) return null;
-            if (Regex.IsMatch(input, @"^[a-zA-Z0-9_-]{11}$")) return input;
-            var m = Regex.Match(input, @"(?:v=|youtu\.be/|shorts/|embed/)([a-zA-Z0-9_-]{11})");
-            return m.Success ? m.Groups[1].Value : null;
+            solidColor1 = c1;
+            solidColor2 = c2;
+            pnlColorPreview.BackColor = c1;
+            pnlColorStop2.BackColor = c2;
+            SetColorMode(1, applyLive: false);
+            SetRgbSliders(activeStopEdit == 2 ? c2 : c1, applyLive: true);
         }
 
         private static Bitmap CropThumbnailBorders(Bitmap src)
@@ -1152,7 +1450,7 @@ namespace AulaRgbApp
 
         private async Task PollMediaThumbnailAsync()
         {
-            if (chkAutoMediaSync == null || !chkAutoMediaSync.Checked || isPollingMedia) return;
+            if (chkColorSync == null || !chkColorSync.Checked || isPollingMedia) return;
             isPollingMedia = true;
             try
             {
@@ -1172,11 +1470,10 @@ namespace AulaRgbApp
                     return;
                 }
 
-                if (result.title == lastMediaTitle && result.bytes.Length == 0) return;
                 if (result.title == lastMediaTitle) return;
 
                 lastMediaTitle = result.title;
-                lblNowPlaying.Text = "Đang phát: " + result.title;
+                lblNowPlaying.Text = "♫ " + result.title;
 
                 if (result.bytes.Length > 0)
                 {
@@ -1184,12 +1481,9 @@ namespace AulaRgbApp
                     using (var rawBmp = new Bitmap(ms))
                     using (var bmp = CropThumbnailBorders(rawBmp))
                     {
-                        var clone = new Bitmap(bmp);
-                        picThumbnail.Image?.Dispose();
-                        picThumbnail.Image = clone;
                         var (c1, c2) = ExtractGradientFromBitmap(bmp);
                         ApplyGradientColors(c1, c2);
-                        SetInfo($"Tự động nạp màu Gradient từ: {result.title}");
+                        SetInfo($"Color Sync (YouTube): {result.title}");
                     }
                 }
             }
@@ -1206,7 +1500,7 @@ namespace AulaRgbApp
         private void RefreshLivePreview()
         {
             if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
-            int count = RustBridge.aula_get_frame_buffer(frameBuf, 80);
+            int count = RustBridge.aula_get_frame_buffer(frameBuf, 96);
             if (count <= 0) return;
 
             for (int i = 0; i < previewKeys.Count; i++)
@@ -1220,84 +1514,375 @@ namespace AulaRgbApp
                 }
             }
 
-            string hex = RustBridge.GetLastPacketHex();
-            if (!string.IsNullOrEmpty(hex) && lblPacketHex != null && lblPacketHex.Text != hex)
-                lblPacketHex.Text = hex;
-
-            if (audioMeter != null && isAudioPlaying)
+            if (audioMeter != null && isPlaying && IsSpectrumEqualizerSelected())
             {
                 audioMeter.Level = RustBridge.aula_get_audio_level();
             }
         }
 
-        private void Build75PercentKeyboard(Panel container, int startX, int startY, List<KeyCapControl> targetList, bool interactive)
+        private void BuildKeyboardForLayout(Panel container, int startX, int startY, List<KeyCapControl> targetList, bool interactive, int layoutIdx)
         {
-            string[,] labels = new string[6, 16]
+            float uStep = layoutIdx == 3 ? 47.5f : 53f;
+            int keyH = 49;
+            const int gap = 4;
+            float totalUnits = layoutIdx == 3 ? 18.25f : (layoutIdx == 0 ? 16.5f : (layoutIdx == 1 ? 16.0f : 15.0f));
+            int rowCount = (layoutIdx == 1 || layoutIdx == 2) ? 5 : 6;
+            int bezelOffsetX = startX + (int)((900 - totalUnits * uStep) / 2) - 10;
+            if (layoutIdx == 0 || layoutIdx == 3) bezelOffsetX = startX - 10;
+            int bezelY = rowCount == 5 ? startY + 24 : startY - 10;
+
+            var bezel = new RoundedPanel
             {
-                { "Esc", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Del", "PgUp", "Knob" },
-                { "`",   "1",  "2",  "3",  "4",  "5",  "6",  "7",  "8",  "9",  "0",   "-",   "=",   "Bksp", "Home", "" },
-                { "Tab", "Q",  "W",  "E",  "R",  "T",  "Y",  "U",  "I",  "O",  "P",   "[",   "]",   "\\",   "PgDn", "" },
-                { "Caps","A",  "S",  "D",  "F",  "G",  "H",  "J",  "K",  "L",  ";",   "'",   "Enter","",     "End",  "" },
-                { "LShf","Z",  "X",  "C",  "V",  "B",  "N",  "M",  ",",  ".",  "/",   "RShf","↑",   "",     "",     "" },
-                { "LCtl","Win","Alt","Space","","",    "RAlt","Fn", "RCtl","←", "↓",  "→",   "",    "",     "",     "" }
+                Location = new Point(bezelOffsetX, bezelY),
+                Size = new Size((int)Math.Ceiling(totalUnits * uStep) + 16, rowCount * (keyH + gap) + 16),
+                BackColor = Color.FromArgb(18, 20, 26),
+                CornerRadius = 12,
+                BorderColor = Color.FromArgb(62, 66, 82)
             };
+            container.Controls.Add(bezel);
 
-            const int cellW = 51;
-            const int cellH = 49;
-            const int gap = 5;
+            var keys = new List<(int row, float x, float w, string text, int colIdx, bool isKnob)>();
 
-            for (int r = 0; r < 6; r++)
+            if (layoutIdx == 0 || layoutIdx == 3)
             {
-                for (int c = 0; c < 16; c++)
+                keys.Add((0, 0.00f, 1.00f, "Esc", 0, false));
+                keys.Add((0, 1.50f, 1.00f, "F1", 1, false)); keys.Add((0, 2.50f, 1.00f, "F2", 2, false));
+                keys.Add((0, 3.50f, 1.00f, "F3", 3, false)); keys.Add((0, 4.50f, 1.00f, "F4", 4, false));
+                keys.Add((0, 5.75f, 1.00f, "F5", 5, false)); keys.Add((0, 6.75f, 1.00f, "F6", 6, false));
+                keys.Add((0, 7.75f, 1.00f, "F7", 7, false)); keys.Add((0, 8.75f, 1.00f, "F8", 8, false));
+                keys.Add((0, 10.00f, 1.00f, "F9", 9, false)); keys.Add((0, 11.00f, 1.00f, "F10", 10, false));
+                keys.Add((0, 12.00f, 1.00f, "F11", 11, false)); keys.Add((0, 13.00f, 1.00f, "F12", 12, false));
+                if (layoutIdx == 0)
                 {
-                    string text = labels[r, c];
-                    if (string.IsNullOrEmpty(text)) continue;
-
-                    int ledIdx = c * 6 + r;
-                    if (ledIdx >= perKeyColors.Length) ledIdx = perKeyColors.Length - 1;
-
-                    int widthUnits = text == "Space" ? 3 : 1;
-
-                    var cap = new KeyCapControl
-                    {
-                        Text = text,
-                        LedIndex = ledIdx,
-                        KeyColor = perKeyColors[ledIdx],
-                        Location = new Point(startX + c * (cellW + gap), startY + r * (cellH + gap)),
-                        Size = new Size(cellW * widthUnits + (widthUnits - 1) * gap, cellH)
-                    };
-                    if (interactive)
-                    {
-                        cap.Click += (s, e) =>
-                        {
-                            perKeyColors[cap.LedIndex] = activeBrushColor;
-                            cap.KeyColor = activeBrushColor;
-                        };
-                    }
-                    else
-                    {
-                        cap.Cursor = Cursors.Default;
-                    }
-                    targetList.Add(cap);
-                    container.Controls.Add(cap);
+                    keys.Add((0, 14.25f, 1.00f, "Del", 13, false));
+                    keys.Add((0, 15.50f, 1.00f, "Knob", 15, true));
                 }
+                else
+                {
+                    keys.Add((0, 15.25f, 1.00f, "Prt", 13, false));
+                    keys.Add((0, 16.25f, 1.00f, "Scr", 14, false));
+                    keys.Add((0, 17.25f, 1.00f, "Pau", 15, false));
+                }
+            }
+
+            int rOff = (layoutIdx == 1 || layoutIdx == 2) ? 0 : 1;
+
+            string numFirst = (layoutIdx == 1 || layoutIdx == 2) ? "Esc" : "`";
+            keys.Add((rOff, 0.00f, 1.00f, numFirst, 0, false));
+            string[] nums = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=" };
+            for (int i = 0; i < nums.Length; i++) keys.Add((rOff, 1.00f + i, 1.00f, nums[i], i + 1, false));
+            keys.Add((rOff, 13.00f, 2.00f, "Backspace", 13, false));
+            if (layoutIdx == 0) keys.Add((rOff, 15.50f, 1.00f, "Home", 15, false));
+            else if (layoutIdx == 1) keys.Add((rOff, 15.00f, 1.00f, "Del", 15, false));
+            else if (layoutIdx == 3)
+            {
+                keys.Add((rOff, 15.25f, 1.00f, "Ins", 13, false));
+                keys.Add((rOff, 16.25f, 1.00f, "Hom", 14, false));
+                keys.Add((rOff, 17.25f, 1.00f, "PgU", 15, false));
+            }
+
+            keys.Add((rOff + 1, 0.00f, 1.50f, "Tab", 0, false));
+            string[] qrow = { "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]" };
+            for (int i = 0; i < qrow.Length; i++) keys.Add((rOff + 1, 1.50f + i, 1.00f, qrow[i], i + 1, false));
+            keys.Add((rOff + 1, 13.50f, 1.50f, "\\", 13, false));
+            if (layoutIdx == 0) keys.Add((rOff + 1, 15.50f, 1.00f, "PgUp", 15, false));
+            else if (layoutIdx == 1) keys.Add((rOff + 1, 15.00f, 1.00f, "PgU", 15, false));
+            else if (layoutIdx == 3)
+            {
+                keys.Add((rOff + 1, 15.25f, 1.00f, "Del", 13, false));
+                keys.Add((rOff + 1, 16.25f, 1.00f, "End", 14, false));
+                keys.Add((rOff + 1, 17.25f, 1.00f, "PgD", 15, false));
+            }
+
+            keys.Add((rOff + 2, 0.00f, 1.75f, "Caps", 0, false));
+            string[] arow = { "A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'" };
+            for (int i = 0; i < arow.Length; i++) keys.Add((rOff + 2, 1.75f + i, 1.00f, arow[i], i + 1, false));
+            keys.Add((rOff + 2, 12.75f, 2.25f, "Enter", 13, false));
+            if (layoutIdx == 0) keys.Add((rOff + 2, 15.50f, 1.00f, "PgDn", 15, false));
+            else if (layoutIdx == 1) keys.Add((rOff + 2, 15.00f, 1.00f, "PgD", 15, false));
+
+            keys.Add((rOff + 3, 0.00f, 2.25f, "Shift", 0, false));
+            string[] zrow = { "Z", "X", "C", "V", "B", "N", "M", ",", ".", "/" };
+            for (int i = 0; i < zrow.Length; i++) keys.Add((rOff + 3, 2.25f + i, 1.00f, zrow[i], i + 1, false));
+            if (layoutIdx == 2)
+            {
+                keys.Add((rOff + 3, 12.25f, 2.75f, "Shift", 13, false));
+            }
+            else if (layoutIdx == 3)
+            {
+                keys.Add((rOff + 3, 12.25f, 2.75f, "Shift", 13, false));
+                keys.Add((rOff + 3, 16.25f, 1.00f, "↑", 14, false));
+            }
+            else
+            {
+                keys.Add((rOff + 3, 12.25f, 1.75f, "Shift", 12, false));
+                if (layoutIdx == 0)
+                {
+                    keys.Add((rOff + 3, 14.25f, 1.00f, "↑", 14, false));
+                    keys.Add((rOff + 3, 15.50f, 1.00f, "End", 15, false));
+                }
+                else
+                {
+                    keys.Add((rOff + 3, 14.00f, 1.00f, "↑", 14, false));
+                    keys.Add((rOff + 3, 15.00f, 1.00f, "End", 15, false));
+                }
+            }
+
+            keys.Add((rOff + 4, 0.00f, 1.25f, "Ctrl", 0, false));
+            keys.Add((rOff + 4, 1.25f, 1.25f, "Win", 1, false));
+            keys.Add((rOff + 4, 2.50f, 1.25f, "Alt", 2, false));
+            keys.Add((rOff + 4, 3.75f, 6.25f, "Space", 6, false));
+            if (layoutIdx == 2 || layoutIdx == 3)
+            {
+                keys.Add((rOff + 4, 10.00f, 1.25f, "Alt", 10, false));
+                keys.Add((rOff + 4, 11.25f, 1.25f, "Fn", 11, false));
+                keys.Add((rOff + 4, 12.50f, 1.25f, "Menu", 12, false));
+                keys.Add((rOff + 4, 13.75f, 1.25f, "Ctrl", 13, false));
+                if (layoutIdx == 3)
+                {
+                    keys.Add((rOff + 4, 15.25f, 1.00f, "←", 13, false));
+                    keys.Add((rOff + 4, 16.25f, 1.00f, "↓", 14, false));
+                    keys.Add((rOff + 4, 17.25f, 1.00f, "→", 15, false));
+                }
+            }
+            else if (layoutIdx == 1)
+            {
+                keys.Add((rOff + 4, 10.00f, 1.00f, "Alt", 10, false));
+                keys.Add((rOff + 4, 11.00f, 1.00f, "Fn", 11, false));
+                keys.Add((rOff + 4, 12.00f, 1.00f, "Ctrl", 12, false));
+                keys.Add((rOff + 4, 13.00f, 1.00f, "←", 13, false));
+                keys.Add((rOff + 4, 14.00f, 1.00f, "↓", 14, false));
+                keys.Add((rOff + 4, 15.00f, 1.00f, "→", 15, false));
+            }
+            else
+            {
+                keys.Add((rOff + 4, 10.00f, 1.00f, "Alt", 10, false));
+                keys.Add((rOff + 4, 11.00f, 1.00f, "Fn", 11, false));
+                keys.Add((rOff + 4, 12.00f, 1.00f, "Ctrl", 12, false));
+                keys.Add((rOff + 4, 13.25f, 1.00f, "←", 13, false));
+                keys.Add((rOff + 4, 14.25f, 1.00f, "↓", 14, false));
+                keys.Add((rOff + 4, 15.25f, 1.00f, "→", 15, false));
+            }
+
+            foreach (var k in keys)
+            {
+                int ledIdx = Math.Min(95, k.colIdx * 6 + k.row);
+                var cap = new KeyCapControl
+                {
+                    Text = k.text,
+                    LedIndex = ledIdx,
+                    IsKnob = k.isKnob,
+                    KeyColor = Color.Black,
+                    Location = new Point(10 + (int)Math.Round(k.x * uStep), 10 + k.row * (keyH + gap)),
+                    Size = new Size((int)Math.Round(k.w * uStep) - gap, keyH)
+                };
+                if (interactive)
+                {
+                    cap.MouseDown += (s, e) =>
+                    {
+                        bool erase = (e.Button == MouseButtons.Right);
+                        layerColors[activeLayer, cap.LedIndex] = erase ? Color.Black : activeBrushColor;
+                        RefreshLayerKeyVisuals();
+                    };
+                }
+                else
+                {
+                    cap.Cursor = Cursors.Hand;
+                    cap.MouseDown += (s, e) =>
+                    {
+                        if (cbRustAnim != null && cbRustAnim.SelectedIndex == 12)
+                            RustBridge.aula_snow_clear_key(cap.LedIndex);
+                    };
+                }
+                targetList.Add(cap);
+                bezel.Controls.Add(cap);
             }
         }
 
         private void SendPerKeyColors()
         {
             SetPlayingState(false);
-            byte[] payload = new byte[perKeyColors.Length * 3];
-            for (int i = 0; i < perKeyColors.Length; i++)
+            const int keysPerLayer = 96;
+            byte[] payload = new byte[LayerCount * keysPerLayer * 3];
+            // Only export visible keys on the active layout per layer so unused matrix slots stay black
+            for (int l = 0; l < LayerCount; l++)
             {
-                payload[i * 3] = perKeyColors[i].R;
-                payload[i * 3 + 1] = perKeyColors[i].G;
-                payload[i * 3 + 2] = perKeyColors[i].B;
+                foreach (var kb in keyButtons)
+                {
+                    int i = kb.LedIndex;
+                    if (i >= 0 && i < keysPerLayer)
+                    {
+                        Color c = layerColors[l, i];
+                        int off = (l * keysPerLayer + i) * 3;
+                        payload[off] = c.R;
+                        payload[off + 1] = c.G;
+                        payload[off + 2] = c.B;
+                    }
+                }
             }
-            CheckResult(RustBridge.aula_set_per_key_colors(payload, perKeyColors.Length), "Đã gửi màu từng phím xuống bàn phím!");
+            int res = RustBridge.aula_start_multi_layers(payload, LayerCount, keysPerLayer, layerEffects, layerMotions, layerSpeeds);
+            if (res == 0)
+            {
+                activeRunMode = "perkey";
+                SaveSettings();
+            }
+            CheckResult(res, "Đã áp dụng 4 lớp hiệu ứng Per-Key (Lớp 1 ưu tiên cao nhất)!");
         }
 
-        private void SetRgbSliders(Color c)
+        private static string ColorToHex(Color c) => $"{c.R:X2}{c.G:X2}{c.B:X2}";
+
+        private static Color HexToColor(string hex, Color fallback)
+        {
+            if (string.IsNullOrWhiteSpace(hex) || hex.Length != 6) return fallback;
+            if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out int rgb))
+                return Color.FromArgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            return fallback;
+        }
+
+        private void SaveSettings()
+        {
+            if (isLoadingSettings) return;
+            try
+            {
+                string dir = Path.GetDirectoryName(SettingsFilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+                var lines = new List<string>
+                {
+                    $"RunMode={activeRunMode}",
+                    $"UseMock={(RustBridge.aula_get_connection_mode() == (int)ConnectionMode.VirtualMock ? 1 : 0)}",
+                    $"ColorMode={activeColorMode}",
+                    $"Color1={ColorToHex(solidColor1)}",
+                    $"Color2={ColorToHex(solidColor2)}",
+                    $"ColorSync={(chkColorSync != null && chkColorSync.Checked ? 1 : 0)}",
+                    $"Brightness={(slBrightness != null ? slBrightness.Value : 100)}",
+                    $"Speed={(slSpeed != null ? slSpeed.Value : 5)}",
+                    $"AnimIndex={(cbRustAnim != null ? cbRustAnim.SelectedIndex : 0)}",
+                    $"WaveDirIndex={(cbWaveDir != null ? cbWaveDir.SelectedIndex : 0)}",
+                    $"AudioStyleIndex={(cbAudioStyle != null ? cbAudioStyle.SelectedIndex : 0)}",
+                    $"GradDirIndex={(cbGradDir != null ? cbGradDir.SelectedIndex : 0)}",
+                    $"AudioSens={(slAudioSens != null ? slAudioSens.Value : 70)}",
+                    $"AudioBri={(slAudioBri != null ? slAudioBri.Value : 100)}",
+                    $"LayoutIndex={activeLayoutIndex}",
+                    $"ActiveLayer={activeLayer}",
+                    $"BrushColor={ColorToHex(activeBrushColor)}",
+                    $"LayerEffects={string.Join(",", layerEffects)}",
+                    $"LayerMotions={string.Join(",", layerMotions)}",
+                    $"LayerSpeeds={string.Join(",", layerSpeeds)}"
+                };
+
+                for (int l = 0; l < LayerCount; l++)
+                {
+                    var row = new string[96];
+                    for (int i = 0; i < 96; i++) row[i] = ColorToHex(layerColors[l, i]);
+                    lines.Add($"LayerColors{l}={string.Join(",", row)}");
+                }
+
+                File.WriteAllLines(SettingsFilePath, lines);
+            }
+            catch { }
+        }
+
+        private void LoadSettings()
+        {
+            if (!File.Exists(SettingsFilePath)) return;
+            isLoadingSettings = true;
+            bool useMock = false;
+            try
+            {
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string raw in File.ReadAllLines(SettingsFilePath))
+                {
+                    int eq = raw.IndexOf('=');
+                    if (eq > 0) map[raw.Substring(0, eq).Trim()] = raw.Substring(eq + 1).Trim();
+                }
+
+                int GetInt(string key, int def, int min, int max) =>
+                    map.TryGetValue(key, out string v) && int.TryParse(v, out int n)
+                        ? Math.Max(min, Math.Min(max, n))
+                        : def;
+
+                if (map.TryGetValue("RunMode", out string rm)) activeRunMode = rm;
+                useMock = GetInt("UseMock", 0, 0, 1) == 1;
+
+                if (map.TryGetValue("Color1", out string c1)) solidColor1 = HexToColor(c1, solidColor1);
+                if (map.TryGetValue("Color2", out string c2)) solidColor2 = HexToColor(c2, solidColor2);
+                byte cm = (byte)GetInt("ColorMode", 0, 0, 2);
+
+                if (slBrightness != null) slBrightness.Value = GetInt("Brightness", 85, 0, 100);
+                if (slSpeed != null) slSpeed.Value = GetInt("Speed", 5, 1, 10);
+                if (cbWaveDir != null) cbWaveDir.SelectedIndex = GetInt("WaveDirIndex", 0, 0, 3);
+                if (cbAudioStyle != null) cbAudioStyle.SelectedIndex = GetInt("AudioStyleIndex", 0, 0, 3);
+                if (cbGradDir != null) cbGradDir.SelectedIndex = GetInt("GradDirIndex", 0, 0, 3);
+                if (slAudioSens != null) slAudioSens.Value = GetInt("AudioSens", 70, 1, 100);
+                if (slAudioBri != null) slAudioBri.Value = GetInt("AudioBri", 100, 0, 100);
+                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, 12);
+                if (chkColorSync != null) chkColorSync.Checked = GetInt("ColorSync", 0, 0, 1) == 1;
+
+                SetColorMode(cm, applyLive: false);
+                if (pnlColorStop2 != null) pnlColorStop2.BackColor = solidColor2;
+                SetRgbSliders(solidColor1, applyLive: false);
+
+                activeLayoutIndex = GetInt("LayoutIndex", 0, 0, 3);
+                if (cbKeyLayout != null) cbKeyLayout.SelectedIndex = activeLayoutIndex;
+
+                if (map.TryGetValue("BrushColor", out string bc)) activeBrushColor = HexToColor(bc, activeBrushColor);
+                if (pnlBrushPreview != null) pnlBrushPreview.BackColor = activeBrushColor;
+
+                if (map.TryGetValue("LayerEffects", out string le))
+                {
+                    var parts = le.Split(',');
+                    for (int l = 0; l < Math.Min(LayerCount, parts.Length); l++)
+                        if (byte.TryParse(parts[l], out byte val)) layerEffects[l] = val;
+                }
+                if (map.TryGetValue("LayerMotions", out string lm))
+                {
+                    var parts = lm.Split(',');
+                    for (int l = 0; l < Math.Min(LayerCount, parts.Length); l++)
+                        if (byte.TryParse(parts[l], out byte val)) layerMotions[l] = val;
+                }
+                if (map.TryGetValue("LayerSpeeds", out string ls))
+                {
+                    var parts = ls.Split(',');
+                    for (int l = 0; l < Math.Min(LayerCount, parts.Length); l++)
+                        if (byte.TryParse(parts[l], out byte val)) layerSpeeds[l] = Math.Max((byte)1, Math.Min((byte)10, val));
+                }
+                for (int l = 0; l < LayerCount; l++)
+                {
+                    if (map.TryGetValue($"LayerColors{l}", out string lc))
+                    {
+                        var parts = lc.Split(',');
+                        for (int i = 0; i < Math.Min(96, parts.Length); i++)
+                            layerColors[l, i] = HexToColor(parts[i], Color.Black);
+                    }
+                }
+
+                activeLayer = GetInt("ActiveLayer", 0, 0, LayerCount - 1);
+                if (cbActiveLayer != null) cbActiveLayer.SelectedIndex = activeLayer;
+                SyncLayerControlsFromState();
+                RefreshLayerKeyVisuals();
+            }
+            catch { }
+            finally
+            {
+                isLoadingSettings = false;
+            }
+
+            if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected && useMock)
+            {
+                RustBridge.aula_connect_virtual();
+                UpdateConnectionStatus();
+            }
+
+            if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
+            {
+                if (activeRunMode == "static") ApplyStaticColorNow();
+                else if (activeRunMode == "effect") StartCurrentAnimation();
+                else if (activeRunMode == "perkey") SendPerKeyColors();
+            }
+        }
+
+        private void SetRgbSliders(Color c, bool applyLive = true)
         {
             updatingSliders = true;
             slRed.Value = c.R;
@@ -1305,13 +1890,26 @@ namespace AulaRgbApp
             slBlue.Value = c.B;
             updatingSliders = false;
 
-            pnlColorPreview.BackColor = c;
-            lblHex.Text = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+            if (activeColorMode == 1 && activeStopEdit == 2)
+            {
+                solidColor2 = c;
+                pnlColorStop2.BackColor = c;
+            }
+            else
+            {
+                solidColor1 = c;
+                pnlColorPreview.BackColor = c;
+            }
+            pnlColorGradBar.Color1 = solidColor1;
+            pnlColorGradBar.Color2 = solidColor2;
+            pnlColorGradBar.Invalidate();
+            lblHex.Text = activeColorMode == 2 ? "Colorful (Đa sắc)" : $"#{c.R:X2}{c.G:X2}{c.B:X2}";
             lblRedVal.Text = c.R.ToString();
             lblGreenVal.Text = c.G.ToString();
             lblBlueVal.Text = c.B.ToString();
             activeBrushColor = c;
             if (pnlBrushPreview != null) pnlBrushPreview.BackColor = c;
+            if (applyLive) ApplyColorLive();
         }
 
         private void TryConnect()
@@ -1324,11 +1922,14 @@ namespace AulaRgbApp
                 string err = RustBridge.GetLastError();
                 if (!string.IsNullOrEmpty(err)) SetError(err);
             }
+            else if (res == (int)ConnectionMode.UnsupportedMock)
+            {
+                string err = RustBridge.GetLastError();
+                SetError(string.IsNullOrEmpty(err) ? "Bàn phím chưa được hỗ trợ — đang chạy Giả lập." : err);
+            }
             else
             {
-                SetInfo(res == 1
-                    ? $"Đã kết nối: {RustBridge.GetDeviceName()}"
-                    : $"Đã kết nối: {RustBridge.GetDeviceName()}");
+                SetInfo($"Đã kết nối: {RustBridge.GetDeviceName()}");
             }
         }
 
@@ -1352,10 +1953,9 @@ namespace AulaRgbApp
                     lblStatus.Text = $"● {devName}";
                     lblStatus.ForeColor = Color.FromArgb(185, 145, 255);
                     break;
-                case ConnectionMode.BluetoothReadOnly:
-                case ConnectionMode.OtherDeviceReadOnly:
+                case ConnectionMode.UnsupportedMock:
                     lblStatus.Text = $"● {devName}";
-                    lblStatus.ForeColor = Color.FromArgb(255, 195, 75);
+                    lblStatus.ForeColor = Color.FromArgb(255, 185, 70);
                     break;
                 default:
                     lblStatus.Text = "● Chưa kết nối";
@@ -1631,6 +2231,7 @@ namespace AulaRgbApp
             protected override void OnPaint(PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(BgPanel);
                 const int pad = 9;
                 int trackY = Height / 2 - 3;
                 int trackW = Width - pad * 2;
@@ -1663,6 +2264,8 @@ namespace AulaRgbApp
         {
             public Color Color1 { get; set; } = Color.Magenta;
             public Color Color2 { get; set; } = Color.Cyan;
+            public bool IsRainbow { get; set; }
+            public string LabelText { get; set; }
 
             public GradientPreviewPanel()
             {
@@ -1672,13 +2275,180 @@ namespace AulaRgbApp
             protected override void OnPaint(PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(BgPanel);
                 var rect = new Rectangle(0, 0, Width - 1, Height - 1);
                 using (var path = RoundedRect(rect, 8))
                 using (var grad = new LinearGradientBrush(rect, Color1, Color2, 0f))
                 using (var pen = new Pen(BorderSubtle, 1f))
                 {
+                    if (IsRainbow)
+                    {
+                        var cb = new ColorBlend
+                        {
+                            Colors = new[] { Color.Red, Color.Yellow, Color.Lime, Color.Cyan, Color.DodgerBlue, Color.Magenta },
+                            Positions = new[] { 0f, 0.2f, 0.4f, 0.6f, 0.8f, 1f }
+                        };
+                        grad.InterpolationColors = cb;
+                    }
                     e.Graphics.FillPath(grad, path);
                     e.Graphics.DrawPath(pen, path);
+                }
+
+                if (!string.IsNullOrEmpty(LabelText))
+                {
+                    using (var f = new Font("Segoe UI Semibold", 9.5f))
+                    {
+                        TextRenderer.DrawText(e.Graphics, LabelText, f, rect, Color.White,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    }
+                }
+            }
+        }
+
+        private sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+        {
+            public DarkMenuRenderer() : base(new DarkColorTable()) { }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                e.TextColor = TextPrimary;
+                base.OnRenderItemText(e);
+            }
+        }
+
+        private sealed class DarkColorTable : ProfessionalColorTable
+        {
+            public override Color ToolStripDropDownBackground => BgCard;
+            public override Color MenuBorder => BorderSubtle;
+            public override Color MenuItemBorder => Accent;
+            public override Color MenuItemSelected => Color.FromArgb(52, 58, 76);
+            public override Color ImageMarginGradientBegin => BgCard;
+            public override Color ImageMarginGradientMiddle => BgCard;
+            public override Color ImageMarginGradientEnd => BgCard;
+        }
+
+        private sealed class ModernDropdown : Control
+        {
+            private readonly List<string> items = new List<string>();
+            private int selectedIndex = -1;
+            private bool hovered;
+            private ContextMenuStrip activeMenu;
+
+            public event EventHandler SelectedIndexChanged;
+
+            public ModernDropdown()
+            {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+                Cursor = Cursors.Hand;
+                Font = new Font("Segoe UI", 9.5f);
+                ForeColor = TextPrimary;
+            }
+
+            public void SetItems(IEnumerable<string> newItems)
+            {
+                items.Clear();
+                items.AddRange(newItems);
+                if (items.Count > 0 && selectedIndex < 0) selectedIndex = 0;
+                Invalidate();
+            }
+
+            public object SelectedItem => (selectedIndex >= 0 && selectedIndex < items.Count) ? items[selectedIndex] : null;
+
+            public int SelectedIndex
+            {
+                get => selectedIndex;
+                set
+                {
+                    if (value >= -1 && value < items.Count && value != selectedIndex)
+                    {
+                        selectedIndex = value;
+                        Invalidate();
+                        SelectedIndexChanged?.Invoke(this, EventArgs.Empty);
+                    }
+                }
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+
+            protected override void OnClick(EventArgs e)
+            {
+                base.OnClick(e);
+                activeMenu?.Dispose();
+                var menu = new ContextMenuStrip
+                {
+                    Renderer = new DarkMenuRenderer(),
+                    ShowImageMargin = false,
+                    Font = Font,
+                    BackColor = BgCard,
+                    ForeColor = TextPrimary
+                };
+                for (int i = 0; i < items.Count; i++)
+                {
+                    int idx = i;
+                    var mi = new ToolStripMenuItem(items[i])
+                    {
+                        BackColor = (i == selectedIndex) ? Color.FromArgb(46, 54, 74) : BgCard,
+                        ForeColor = TextPrimary,
+                        AutoSize = false,
+                        Size = new Size(Math.Max(180, Width - 2), 30)
+                    };
+                    mi.Click += (s, args) => SelectedIndex = idx;
+                    menu.Items.Add(mi);
+                }
+                activeMenu = menu;
+                menu.Closed += (s, args) =>
+                {
+                    if (IsHandleCreated && !IsDisposed)
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (ReferenceEquals(activeMenu, menu)) activeMenu = null;
+                            menu.Dispose();
+                        }));
+                    }
+                };
+                menu.Show(this, new Point(0, Height + 2));
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    activeMenu?.Dispose();
+                    activeMenu = null;
+                }
+                base.Dispose(disposing);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(BgPanel);
+                var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+                Color fill = hovered ? Color.FromArgb(40, 44, 56) : BgCard;
+                Color border = hovered ? Accent : BorderSubtle;
+
+                using (var path = RoundedRect(rect, 8))
+                using (var bg = new SolidBrush(fill))
+                using (var pen = new Pen(border, 1f))
+                {
+                    e.Graphics.FillPath(bg, path);
+                    e.Graphics.DrawPath(pen, path);
+                }
+
+                string text = SelectedItem?.ToString() ?? string.Empty;
+                var textRect = new Rectangle(12, 0, Math.Max(10, Width - 36), Height);
+                TextRenderer.DrawText(e.Graphics, text, Font, textRect, TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                // Sleek chevron arrow
+                int cx = Width - 18;
+                int cy = Height / 2 - 2;
+                using (var arrowPen = new Pen(TextMuted, 1.8f))
+                {
+                    e.Graphics.DrawLine(arrowPen, cx - 4, cy, cx, cy + 4);
+                    e.Graphics.DrawLine(arrowPen, cx, cy + 4, cx + 4, cy);
                 }
             }
         }
@@ -1735,11 +2505,24 @@ namespace AulaRgbApp
         private sealed class KeyCapControl : Control
         {
             private Color keyColor = Color.FromArgb(0, 180, 255);
+            private string layerBadge = string.Empty;
+            private bool isDimmedOtherLayer;
             public int LedIndex { get; set; }
+            public bool IsKnob { get; set; }
             public Color KeyColor
             {
                 get => keyColor;
                 set { keyColor = value; Invalidate(); }
+            }
+            public string LayerBadge
+            {
+                get => layerBadge;
+                set { layerBadge = value ?? string.Empty; Invalidate(); }
+            }
+            public bool IsDimmedOtherLayer
+            {
+                get => isDimmedOtherLayer;
+                set { isDimmedOtherLayer = value; Invalidate(); }
             }
 
             public KeyCapControl()
@@ -1752,6 +2535,23 @@ namespace AulaRgbApp
             protected override void OnPaint(PaintEventArgs e)
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(Color.FromArgb(18, 20, 26));
+
+                if (IsKnob)
+                {
+                    int d = Math.Min(Width, Height) - 6;
+                    var circle = new Rectangle((Width - d) / 2, (Height - d) / 2, d, d);
+                    using (var bg = new SolidBrush(Color.FromArgb(34, 37, 48)))
+                    using (var pen = new Pen(keyColor, 2.4f))
+                    {
+                        e.Graphics.FillEllipse(bg, circle);
+                        e.Graphics.DrawEllipse(pen, circle);
+                    }
+                    TextRenderer.DrawText(e.Graphics, Text, Font, circle,
+                        Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    return;
+                }
+
                 var rect = new Rectangle(1, 1, Width - 3, Height - 3);
                 using (var path = RoundedRect(rect, 6))
                 using (var bg = new SolidBrush(Color.FromArgb(26, 28, 36)))
@@ -1767,6 +2567,16 @@ namespace AulaRgbApp
 
                 TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(2, 2, Width - 4, Height - 10),
                     Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+                if (!string.IsNullOrEmpty(layerBadge))
+                {
+                    using (var bf = new Font("Segoe UI", 6.5f, FontStyle.Bold))
+                    {
+                        Color bc = isDimmedOtherLayer ? Color.FromArgb(160, 170, 195) : Color.FromArgb(255, 215, 100);
+                        TextRenderer.DrawText(e.Graphics, layerBadge, bf, new Rectangle(2, 2, Width - 5, 12),
+                            bc, TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+                    }
+                }
             }
         }
     }

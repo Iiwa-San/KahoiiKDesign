@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
 use windows::Storage::Streams::DataReader;
 
-// Hardware IDs for AULA S75 PRO / F75 (BY Tech / SinoWealth / Compx)
+// Hardware IDs for BY Tech / SinoWealth / Compx keyboards
 const WIRED_VID: u16 = 0x258A;
-const WIRED_PID: u16 = 0x010C;
 
 const DONGLE_VID: u16 = 0x3554;
 const DONGLE_PID: u16 = 0xFA09;
@@ -35,7 +34,7 @@ const DONGLE_CHUNK_GAP_MS: u64 = 13;
 const DONGLE_MIN_HW_GAP_MS: u64 = 95; // ~10.5 FPS max on physical 2.4GHz
 
 const MAX_KEYS: usize = 126;
-const ACTIVE_KEY_COUNT: usize = 80;
+const ACTIVE_KEY_COUNT: usize = 96; // 16 cols * 6 rows
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
@@ -44,8 +43,7 @@ pub enum ConnectionMode {
     Wired = 1,
     Wireless24G = 2,
     VirtualMock = 3,
-    BluetoothReadOnly = 4,
-    OtherDeviceReadOnly = 5,
+    UnsupportedMock = 4,
 }
 
 struct DeviceState {
@@ -55,7 +53,6 @@ struct DeviceState {
     device_name: String,
     last_error: String,
     virtual_frame: [[u8; 3]; MAX_KEYS],
-    last_packet_hex: String,
 }
 
 impl DeviceState {
@@ -67,7 +64,6 @@ impl DeviceState {
             device_name: "Chưa kết nối".to_string(),
             last_error: String::new(),
             virtual_frame: [[0u8; 3]; MAX_KEYS],
-            last_packet_hex: String::new(),
         }
     }
 
@@ -83,6 +79,7 @@ struct AnimState {
 
 static DEVICE_STATE: OnceLock<Mutex<DeviceState>> = OnceLock::new();
 static ANIM_STATE: OnceLock<Mutex<AnimState>> = OnceLock::new();
+static SNOW_GRID: OnceLock<Mutex<[[u8; 6]; 16]>> = OnceLock::new();
 static AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static SPECTRUM_BITS: [AtomicU32; 16] = [
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
@@ -124,6 +121,10 @@ fn anim_state() -> &'static Mutex<AnimState> {
             thread: None,
         })
     })
+}
+
+fn snow_grid() -> &'static Mutex<[[u8; 6]; 16]> {
+    SNOW_GRID.get_or_init(|| Mutex::new([[0u8; 6]; 16]))
 }
 
 fn stop_animation_sync() {
@@ -335,57 +336,216 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
-fn render_animation_frame(
+fn sample_color_mode(
+    color_mode: u8,
+    pos_t: f32,
+    time_t: f32,
+    bri: f32,
+    c1: [u8; 3],
+    c2: [u8; 3],
+) -> [u8; 3] {
+    match color_mode {
+        // 1: Gradient (c1 -> c2)
+        1 => {
+            let g = lerp_rgb(c1, c2, pos_t);
+            [
+                (g[0] as f32 * bri) as u8,
+                (g[1] as f32 * bri) as u8,
+                (g[2] as f32 * bri) as u8,
+            ]
+        }
+        // 2: Colorful (rainbow)
+        2 => hsv_to_rgb(pos_t + time_t * 0.12, 1.0, bri),
+        // 0: Single color (c1)
+        _ => [
+            (c1[0] as f32 * bri) as u8,
+            (c1[1] as f32 * bri) as u8,
+            (c1[2] as f32 * bri) as u8,
+        ],
+    }
+}
+
+fn pseudo_hash(n: u32) -> f32 {
+    let mut x = n.wrapping_mul(0x27d4_eb2d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85eb_ca6b);
+    x ^= x >> 13;
+    (x & 0xFFFF) as f32 / 65535.0
+}
+
+fn render_animation_frame_ex(
     anim_id: u8,
+    color_mode: u8,
+    direction: u8,
     t: f32,
     speed: u8,
     brightness: u8,
-    base_rgb: [u8; 3],
+    c1: [u8; 3],
+    c2: [u8; 3],
 ) -> [[u8; 3]; MAX_KEYS] {
     let mut frame = [[0u8; 3]; MAX_KEYS];
     let spd = (speed.clamp(1, 10) as f32) * 0.25;
     let bri = (brightness.clamp(0, 100) as f32) / 100.0;
 
     for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
-        // Approximate 75% column-major grid: 16 cols x 6 rows
         let col = (idx / 6) as f32;
         let row = (idx % 6) as f32;
+        let pos_x = (col / 15.0).clamp(0.0, 1.0);
+        let pos_y = (row / 5.0).clamp(0.0, 1.0);
+        let axis_pos = match direction {
+            1 => 1.0 - pos_x, // Phải -> Trái
+            2 => pos_y,       // Trên -> Dưới
+            3 => 1.0 - pos_y, // Dưới -> Trên
+            _ => pos_x,       // Trái -> Phải
+        };
+
         *cell = match anim_id {
-            // 1: Rainbow Wave
+            // 1: Wave (4 directions)
             1 => {
-                let hue = (col / 15.0) - t * spd * 0.4;
-                hsv_to_rgb(hue, 1.0, bri)
+                if color_mode == 0 {
+                    let wave = 0.2 + 0.8 * (0.5 + 0.5 * ((axis_pos * 6.5) - t * spd * 3.0).sin());
+                    sample_color_mode(0, axis_pos, t * spd, bri * wave, c1, c2)
+                } else if color_mode == 1 {
+                    let wave = 0.5 + 0.5 * ((axis_pos * 5.0) - t * spd * 2.5).sin();
+                    sample_color_mode(1, wave, t * spd, bri, c1, c2)
+                } else {
+                    let hue = axis_pos - t * spd * 0.4;
+                    hsv_to_rgb(hue, 1.0, bri)
+                }
             }
             // 2: Breathing
             2 => {
                 let pulse = 0.5 - 0.5 * (t * spd * 2.0).cos();
                 let scale = bri * (0.08 + 0.92 * pulse);
-                [
-                    (base_rgb[0] as f32 * scale) as u8,
-                    (base_rgb[1] as f32 * scale) as u8,
-                    (base_rgb[2] as f32 * scale) as u8,
-                ]
+                let p = if color_mode == 2 {
+                    (axis_pos + t * spd * 0.15).rem_euclid(1.0)
+                } else {
+                    axis_pos
+                };
+                sample_color_mode(color_mode, p, t * spd, scale, c1, c2)
             }
-            // 3: Spectrum Color Cycle
+            // 3: Spectrum Cycle
             3 => {
-                let hue = t * spd * 0.2;
-                hsv_to_rgb(hue, 1.0, bri)
+                if color_mode == 1 {
+                    let blend = 0.5 + 0.5 * (t * spd * 1.4).sin();
+                    sample_color_mode(1, blend, t * spd, bri, c1, c2)
+                } else {
+                    let hue = t * spd * 0.2;
+                    hsv_to_rgb(hue, 1.0, bri)
+                }
             }
             // 4: Diagonal Neon Wave
             4 => {
-                let hue = ((col * 0.7 + row * 0.5) / 14.0) - t * spd * 0.45;
-                hsv_to_rgb(hue, 0.95, bri)
+                let diag = ((axis_pos * 0.7 + pos_y * 0.3)).clamp(0.0, 1.0);
+                if color_mode == 0 {
+                    let wave = 0.2 + 0.8 * (0.5 + 0.5 * ((diag * 6.0) - t * spd * 3.0).sin());
+                    sample_color_mode(0, diag, t * spd, bri * wave, c1, c2)
+                } else if color_mode == 1 {
+                    let wave = 0.5 + 0.5 * ((diag * 4.5) - t * spd * 2.6).sin();
+                    sample_color_mode(1, wave, t * spd, bri, c1, c2)
+                } else {
+                    let hue = diag - t * spd * 0.45;
+                    hsv_to_rgb(hue, 0.95, bri)
+                }
             }
-            // 5: Dual Pulse / Center Wave
-            _ => {
-                let dist = ((col - 7.5).abs()) / 7.5;
-                let wave = 0.5 + 0.5 * ((dist * 4.0) - t * spd * 3.0).cos();
+            // 5: Center Pulse
+            5 => {
+                let dist = match direction {
+                    2 | 3 => ((row - 2.5).abs()) / 2.5,
+                    _ => ((col - 7.5).abs()) / 7.5,
+                };
+                let phase = if direction == 1 || direction == 3 {
+                    (dist * 4.0) + t * spd * 3.0
+                } else {
+                    (dist * 4.0) - t * spd * 3.0
+                };
+                let wave = 0.5 + 0.5 * phase.cos();
                 let scale = bri * (0.15 + 0.85 * wave);
-                [
-                    (base_rgb[0] as f32 * scale) as u8,
-                    (base_rgb[1] as f32 * scale) as u8,
-                    (base_rgb[2] as f32 * scale) as u8,
-                ]
+                sample_color_mode(color_mode, dist, t * spd, scale, c1, c2)
+            }
+            // 6: Twinkle / Starlight
+            6 => {
+                let phase = pseudo_hash(idx as u32 + 11) * 6.283;
+                let freq = 1.2 + pseudo_hash(idx as u32 + 97) * 2.5;
+                let tw = (0.5 + 0.5 * (t * spd * freq + phase).sin()).powf(3.0);
+                let p = if color_mode == 2 {
+                    pseudo_hash(idx as u32 + 211)
+                } else {
+                    axis_pos
+                };
+                sample_color_mode(color_mode, p, t * spd, bri * (0.05 + 0.95 * tw), c1, c2)
+            }
+            // 7: Raindrops / Matrix
+            7 => {
+                let col_seed = pseudo_hash((idx / 6) as u32 + 31);
+                let drop_spd = 2.5 + col_seed * 2.2;
+                let head = (t * spd * drop_spd + col_seed * 12.0) % 8.0;
+                let mut dist = head - row;
+                if dist < 0.0 {
+                    dist += 8.0;
+                }
+                let trail = if dist < 3.5 {
+                    (1.0 - dist / 3.5).powf(1.5)
+                } else {
+                    0.04
+                };
+                sample_color_mode(color_mode, pos_y, t * spd, bri * trail, c1, c2)
+            }
+            // 8: Scanner / Radar Sweep
+            8 => {
+                let head = (t * spd * 4.0) % 16.0;
+                let pos = axis_pos * 15.0;
+                let mut dist = head - pos;
+                if dist < 0.0 {
+                    dist += 16.0;
+                }
+                let trail = if dist < 1.0 {
+                    1.0
+                } else if dist < 6.0 {
+                    (1.0 - dist / 6.0).powf(1.6)
+                } else {
+                    0.05
+                };
+                sample_color_mode(color_mode, axis_pos, t * spd, bri * trail, c1, c2)
+            }
+            // 9: Fire / Ember
+            9 => {
+                let n = pseudo_hash((idx as u32).wrapping_add((t * spd * 9.0) as u32 * 37));
+                let height_falloff = (pos_y * 0.75 + 0.25).clamp(0.0, 1.0);
+                let heat = (height_falloff * (0.55 + 0.45 * n)).clamp(0.0, 1.0);
+                if color_mode == 2 {
+                    // Classic flame hue: deep red -> orange -> yellow
+                    hsv_to_rgb(heat * 0.11, 1.0, bri * heat)
+                } else {
+                    sample_color_mode(color_mode, heat, t * spd, bri * heat, c1, c2)
+                }
+            }
+            // 10: Aurora Borealis
+            10 => {
+                let w1 = (col * 0.35 + t * spd * 1.3).sin();
+                let w2 = (row * 0.7 - t * spd * 1.1).cos();
+                let blend = (0.5 + 0.25 * (w1 + w2)).clamp(0.0, 1.0);
+                if color_mode == 2 {
+                    hsv_to_rgb(0.32 + blend * 0.45, 0.9, bri * (0.4 + 0.6 * blend))
+                } else {
+                    sample_color_mode(color_mode, blend, t * spd, bri * (0.35 + 0.65 * blend), c1, c2)
+                }
+            }
+            // 11: Police / Strobe
+            _ => {
+                let left = col < 8.0;
+                let phase = (t * spd * 4.5) % 2.0;
+                let active_left = phase < 1.0;
+                let sub_flash = ((phase % 1.0) * 4.0) as i32 % 2 == 0;
+                if (left == active_left) && sub_flash {
+                    if left {
+                        [(255.0 * bri) as u8, 0, (20.0 * bri) as u8]
+                    } else {
+                        [0, (90.0 * bri) as u8, (255.0 * bri) as u8]
+                    }
+                } else {
+                    [0, 0, 0]
+                }
             }
         };
     }
@@ -404,6 +564,7 @@ fn lerp_rgb(c1: [u8; 3], c2: [u8; 3], t: f32) -> [u8; 3] {
 fn render_audio_gradient_frame(
     style: u8,
     grad_dir: u8,
+    color_mode: u8,
     t: f32,
     audio_level: f32,
     bands: &[f32; 16],
@@ -431,7 +592,11 @@ fn render_audio_gradient_frame(
             // 0: Trái -> Phải
             _ => (col / 15.0).clamp(0.0, 1.0),
         };
-        let grad_col = lerp_rgb(c1, c2, grad_t);
+        let grad_col = match color_mode {
+            1 => lerp_rgb(c1, c2, grad_t),
+            2 => hsv_to_rgb(grad_t + t * 0.15, 1.0, 1.0),
+            _ => c1,
+        };
 
         if style == 4 {
             // 4: 16-Band Spectrum Equalizer (bottom row 5 -> top row 0)
@@ -462,29 +627,26 @@ fn render_audio_gradient_frame(
         }
 
         let scale = match style {
-            // 1: Gradient VU Meter (left -> right)
+            // 1: Gradient VU Meter (left -> right) with smooth soft-knee edge
             1 => {
-                let threshold = col / 15.0;
-                if level >= threshold {
-                    bri * (0.45 + 0.55 * level)
-                } else {
-                    bri * 0.08
-                }
+                let pos = level * 15.5;
+                let edge = ((pos - col + 1.2) / 1.6).clamp(0.0, 1.0);
+                let soft = edge * edge * (3.0 - 2.0 * edge);
+                bri * (0.06 + soft * (0.39 + 0.55 * level))
             }
-            // 2: Gradient Center Pulse
+            // 2: Gradient Center Pulse with smooth radial feather
             2 => {
-                let dist = (col - 7.5).abs() / 7.5;
-                if level >= dist {
-                    bri * (0.45 + 0.55 * level)
-                } else {
-                    bri * 0.08
-                }
+                let dist_cols = (col - 7.5).abs();
+                let pos = level * 8.0;
+                let edge = ((pos - dist_cols + 1.2) / 1.6).clamp(0.0, 1.0);
+                let soft = edge * edge * (3.0 - 2.0 * edge);
+                bri * (0.06 + soft * (0.39 + 0.55 * level))
             }
             // 3: Gradient Beat Wave
             _ => {
                 let wave = 0.5 + 0.5 * ((col * 0.45) - t * 2.4).sin();
                 let shift_col = lerp_rgb(c1, c2, wave);
-                let pulse = bri * (0.18 + 0.82 * level);
+                let pulse = bri * (0.14 + 0.86 * level);
                 *cell = [
                     (shift_col[0] as f32 * pulse) as u8,
                     (shift_col[1] as f32 * pulse) as u8,
@@ -508,6 +670,7 @@ struct AudioAnalyzer {
     envelope: f32,
     agc_peak: f32,
     ring: Vec<f32>,
+    hann: Vec<f32>,
     ring_pos: usize,
     bands: [f32; 16],
     coeffs: [f32; 16],
@@ -516,6 +679,7 @@ struct AudioAnalyzer {
 
 impl AudioAnalyzer {
     fn new(sample_rate: f32, sensitivity: u8) -> Self {
+        const RING_LEN: usize = 1024;
         let mut coeffs = [0.0f32; 16];
         let min_f = 55.0f32;
         let max_f = 10000.0f32;
@@ -524,15 +688,21 @@ impl AudioAnalyzer {
             let omega = 2.0 * std::f32::consts::PI * freq / sample_rate.max(8000.0);
             coeffs[b] = 2.0 * omega.cos();
         }
+        let mut hann = Vec::with_capacity(RING_LEN);
+        for i in 0..RING_LEN {
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (i as f32) / ((RING_LEN - 1) as f32)).cos();
+            hann.push(w);
+        }
         Self {
             low_pass: 0.0,
             envelope: 0.0,
             agc_peak: 0.08,
-            ring: vec![0.0f32; 512],
+            ring: vec![0.0f32; RING_LEN],
+            hann,
             ring_pos: 0,
             bands: [0.0f32; 16],
             coeffs,
-            sens: 0.55 + (sensitivity.clamp(1, 10) as f32) * 0.14,
+            sens: 0.55 + (sensitivity.clamp(1, 100) as f32 / 100.0) * 2.10,
         }
     }
 
@@ -545,12 +715,12 @@ impl AudioAnalyzer {
     fn finish_chunk(&mut self, sum_sq: f32, count: usize) {
         let rms = (sum_sq / (count.max(1) as f32)).sqrt();
 
-        // Noise gate + Automatic Gain Control (AGC) so any YouTube volume works smoothly
-        if rms < 0.0025 {
+        // Noise gate + Automatic Gain Control (AGC)
+        if rms < 0.0020 {
             self.envelope *= 0.80;
             set_audio_level(self.envelope);
             for b in 0..16 {
-                self.bands[b] *= 0.75;
+                self.bands[b] *= 0.78;
             }
             set_spectrum_bands(&self.bands);
             return;
@@ -563,34 +733,26 @@ impl AudioAnalyzer {
         }
 
         let norm_rms = (rms / self.agc_peak) * self.sens;
-        let target = norm_rms.clamp(0.0, 1.0);
-        if target > self.envelope {
-            self.envelope = self.envelope * 0.35 + target * 0.65;
-        } else {
-            self.envelope = self.envelope * 0.84 + target * 0.16;
-        }
+        self.envelope = norm_rms.clamp(0.0, 1.0);
         set_audio_level(self.envelope);
 
-        // 16-band Goertzel spectrum normalized by AGC peak
-        let n = self.ring.len() as f32;
+        // 16-band Hann-windowed Goertzel spectrum in chronological ring order
+        let len = self.ring.len();
+        let n = len as f32;
         for b in 0..16 {
             let coeff = self.coeffs[b];
             let mut q1 = 0.0f32;
             let mut q2 = 0.0f32;
-            for &x in &self.ring {
+            for i in 0..len {
+                let x = self.ring[(self.ring_pos + i) % len] * self.hann[i];
                 let q0 = coeff * q1 - q2 + x;
                 q2 = q1;
                 q1 = q0;
             }
             let mag2 = (q1 * q1 + q2 * q2 - q1 * q2 * coeff).max(0.0);
-            let mag = mag2.sqrt() / (n * 0.5);
+            let mag = mag2.sqrt() / (n * 0.25);
             let tilt = 1.0 + (b as f32) * 0.20;
-            let b_target = ((mag / self.agc_peak) * self.sens * 1.45 * tilt).clamp(0.0, 1.0);
-            if b_target > self.bands[b] {
-                self.bands[b] = self.bands[b] * 0.30 + b_target * 0.70;
-            } else {
-                self.bands[b] = self.bands[b] * 0.78 + b_target * 0.22;
-            }
+            self.bands[b] = ((mag / self.agc_peak) * self.sens * 1.45 * tilt).clamp(0.0, 1.0);
         }
         set_spectrum_bands(&self.bands);
     }
@@ -695,8 +857,9 @@ fn vendor_brand_name(vid: u16) -> Option<&'static str> {
 }
 
 fn probe_wired(api: &HidApi) -> Option<(HidDevice, String)> {
+    // Auto-detect any BY Tech / Sinowealth (VID 258A) keyboard that answers read-only 0x84 with 5A A5
     for info in api.device_list() {
-        if info.vendor_id() == WIRED_VID && info.product_id() == WIRED_PID {
+        if info.vendor_id() == WIRED_VID {
             if let Ok(dev) = info.open_device(api) {
                 if wired_read_config(&dev).is_ok() {
                     let prod = info
@@ -729,39 +892,39 @@ fn probe_dongle(api: &HidApi) -> Option<(HidDevice, String)> {
     None
 }
 
-fn probe_readonly_brand(api: &HidApi) -> Option<(ConnectionMode, String)> {
+fn probe_unsupported_keyboard(api: &HidApi) -> Option<String> {
     for info in api.device_list() {
         let vid = info.vendor_id();
         let pid = info.product_id();
-        let prod_raw = info.product_string().unwrap_or("");
-        if prod_raw.to_ascii_lowercase().contains("mouse") {
+        let prod_raw = info.product_string().unwrap_or("").trim();
+        let lower = prod_raw.to_ascii_lowercase();
+        if lower.contains("mouse") || lower.contains("tablet") || lower.contains("i2c") {
+            continue;
+        }
+        // Skip internal laptop keyboard/ITE RGB controller
+        if vid == 0x048D || vid == 0x04F3 || vid == 0x00FF {
             continue;
         }
         // AULA Bluetooth
         if vid == 0x3554 && (pid == 0xFA07 || pid == 0xFA08) {
-            let prod = if prod_raw.trim().is_empty() {
-                "Bluetooth Keyboard"
-            } else {
-                prod_raw
-            };
-            return Some((
-                ConnectionMode::BluetoothReadOnly,
-                format!("{prod} (Bluetooth - Chỉ xem)"),
-            ));
+            let name = if prod_raw.is_empty() { "Bluetooth Keyboard" } else { prod_raw };
+            return Some(format!("{name} (Bluetooth)"));
         }
-        // Other known keyboard brands (Usage Page 0x01 / Usage 0x06 = Keyboard)
+        // Any other external HID keyboard (Usage Page 0x01 / Usage 0x06)
         if info.usage_page() == 0x01 && info.usage() == 0x06 {
-            if let Some(brand) = vendor_brand_name(vid) {
-                let prod = if prod_raw.trim().is_empty() {
-                    brand
+            let brand = vendor_brand_name(vid);
+            let label = if !prod_raw.is_empty() {
+                if let Some(b) = brand {
+                    format!("{b} - {prod_raw} ({vid:04X}:{pid:04X})")
                 } else {
-                    prod_raw
-                };
-                return Some((
-                    ConnectionMode::OtherDeviceReadOnly,
-                    format!("{brand} - {prod} ({vid:04X}:{pid:04X})"),
-                ));
-            }
+                    format!("{prod_raw} ({vid:04X}:{pid:04X})")
+                }
+            } else if let Some(b) = brand {
+                format!("{b} ({vid:04X}:{pid:04X})")
+            } else {
+                format!("Keyboard ({vid:04X}:{pid:04X})")
+            };
+            return Some(label);
         }
     }
     None
@@ -834,14 +997,14 @@ pub extern "C" fn aula_connect() -> i32 {
         return ConnectionMode::Wireless24G as i32;
     }
 
-    if let Some((ro_mode, name)) = probe_readonly_brand(api) {
-        st.mode = ro_mode;
-        st.device_name = name;
-        st.set_error(
-            "Đã nhận diện bàn phím, nhưng chế độ Bluetooth/hãng này không hỗ trợ chỉnh RGB qua HID. \
-             Hãy cắm cáp USB-C hoặc đầu thu 2.4GHz của AULA S75 PRO.",
-        );
-        return ro_mode as i32;
+    if let Some(name) = probe_unsupported_keyboard(api) {
+        st.device = None;
+        st.mode = ConnectionMode::UnsupportedMock;
+        st.device_name = format!("{name} [Chưa hỗ trợ - Giả lập]");
+        st.set_error(format!(
+            "Bàn phím \"{name}\" chưa được hỗ trợ điều khiển RGB. Chỉ chạy chế độ Giả lập (không nạp lệnh xuống phím)."
+        ));
+        return ConnectionMode::UnsupportedMock as i32;
     }
 
     st.set_error(
@@ -849,18 +1012,6 @@ pub extern "C" fn aula_connect() -> i32 {
          Hãy tắt phần mềm driver của hãng nếu đang chạy nền.",
     );
     ConnectionMode::Disconnected as i32
-}
-
-fn format_wired_live_hex(rgb: &[[u8; 3]; MAX_KEYS]) -> String {
-    let mut payload = [0u8; 378];
-    for (i, c) in rgb.iter().enumerate() {
-        payload[i * 3] = c[0];
-        payload[i * 3 + 1] = c[1];
-        payload[i * 3 + 2] = c[2];
-    }
-    let pkt = build_wired_packet(WIRED_CMD_LIVE_RGB, 378, &payload);
-    let preview: Vec<String> = pkt[..32].iter().map(|b| format!("{:02X}", b)).collect();
-    format!("HID 0x06/0x08 (520B RAM-only): {} ...", preview.join(" "))
 }
 
 #[no_mangle]
@@ -871,7 +1022,6 @@ pub extern "C" fn aula_connect_virtual() -> i32 {
     st.mode = ConnectionMode::VirtualMock;
     st.device_name = "Giả lập".to_string();
     st.last_error.clear();
-    st.last_packet_hex = "Virtual Mock Mode ready (RAM-only 0x08 / 0x88)".to_string();
     ConnectionMode::VirtualMock as i32
 }
 
@@ -899,10 +1049,86 @@ pub extern "C" fn aula_get_frame_buffer(out_ptr: *mut u8, key_count: i32) -> i32
     count as i32
 }
 
-#[no_mangle]
-pub extern "C" fn aula_get_last_packet_hex(buf: *mut c_char, buf_len: i32) -> i32 {
-    let st = state().lock().unwrap();
-    copy_str_to_buf(&st.last_packet_hex, buf, buf_len)
+fn ensure_rgb_ready() -> Result<ConnectionMode, i32> {
+    stop_animation_sync();
+    let mut st = state().lock().unwrap();
+    let mode = st.mode;
+    if mode == ConnectionMode::Disconnected
+        || (mode != ConnectionMode::VirtualMock
+            && mode != ConnectionMode::UnsupportedMock
+            && st.device.is_none())
+    {
+        st.set_error("Chưa kết nối bàn phím.");
+        return Err(-1);
+    }
+    st.last_error.clear();
+    Ok(mode)
+}
+
+fn spawn_frame_worker<F>(mode: ConnectionMode, render_fn: F)
+where
+    F: FnMut(f32, f32) -> [[u8; 3]; MAX_KEYS] + Send + 'static,
+{
+    spawn_frame_worker_with_init(mode, move |_| render_fn);
+}
+
+fn spawn_frame_worker_with_init<I, F>(mode: ConnectionMode, init_fn: I)
+where
+    I: FnOnce(Arc<AtomicBool>) -> F + Send + 'static,
+    F: FnMut(f32, f32) -> [[u8; 3]; MAX_KEYS],
+{
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop_flag.clone();
+
+    let handle = thread::spawn(move || {
+        let mut render_fn = init_fn(thread_stop.clone());
+        let start = Instant::now();
+        let interval = Duration::from_millis(VIRTUAL_FRAME_INTERVAL_MS);
+        let hw_min_gap = match mode {
+            ConnectionMode::Wired => Duration::from_millis(WIRED_MIN_HW_GAP_MS),
+            ConnectionMode::Wireless24G => Duration::from_millis(DONGLE_MIN_HW_GAP_MS),
+            _ => Duration::ZERO,
+        };
+        let mut last_hw_write = Instant::now() - hw_min_gap;
+        let mut last_tick = Instant::now();
+
+        while !thread_stop.load(Ordering::SeqCst) {
+            let tick_start = Instant::now();
+            let dt = last_tick.elapsed().as_secs_f32().min(0.1);
+            last_tick = tick_start;
+            let t = start.elapsed().as_secs_f32();
+            let frame = render_fn(t, dt);
+
+            {
+                let mut guard = state().lock().unwrap();
+                guard.virtual_frame = frame;
+                if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
+                } else if let Some(dev) = guard.device.as_ref() {
+                    if last_hw_write.elapsed() >= hw_min_gap {
+                        last_hw_write = Instant::now();
+                        let _ = match mode {
+                            ConnectionMode::Wired => wired_send_live_frame(dev, &frame),
+                            ConnectionMode::Wireless24G => dongle_send_per_key(dev, &frame),
+                            _ => Ok(()),
+                        };
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let elapsed = tick_start.elapsed();
+            if elapsed < interval {
+                thread::sleep(interval - elapsed);
+            }
+        }
+        set_audio_level(0.0);
+        set_spectrum_bands(&[0.0f32; 16]);
+    });
+
+    let mut anim = anim_state().lock().unwrap();
+    anim.stop_flag = stop_flag;
+    anim.thread = Some(handle);
 }
 
 #[no_mangle]
@@ -967,9 +1193,8 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
             {
                 let mut guard = state().lock().unwrap();
                 guard.virtual_frame = rgb;
-                guard.last_packet_hex = format_wired_live_hex(&rgb);
-                if mode == ConnectionMode::VirtualMock {
-                    // Mock mode: no physical HID write needed
+                if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
+                    // Mock / Unsupported fallback: render to virtual_frame only, never touch hardware
                 } else if let Some(dev) = guard.device.as_ref() {
                     let _ = match mode {
                         ConnectionMode::Wired => wired_send_live_frame(dev, &rgb),
@@ -995,8 +1220,7 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
     anim.thread = Some(handle);
 }
 
-#[no_mangle]
-pub extern "C" fn aula_set_solid_color(r: u8, g: u8, b: u8) -> i32 {
+fn send_static_frame(rgb: [[u8; 3]; MAX_KEYS]) -> i32 {
     stop_animation_sync();
     let mode = {
         let mut st = state().lock().unwrap();
@@ -1005,13 +1229,7 @@ pub extern "C" fn aula_set_solid_color(r: u8, g: u8, b: u8) -> i32 {
             st.set_error("Chưa kết nối bàn phím.");
             return -1;
         }
-
-        let mut rgb = [[0u8; 3]; MAX_KEYS];
-        for c in rgb.iter_mut().take(ACTIVE_KEY_COUNT) {
-            *c = [r, g, b];
-        }
         st.virtual_frame = rgb;
-        st.last_packet_hex = format_wired_live_hex(&rgb);
 
         let res = match mode {
             ConnectionMode::Wired => match st.device.as_ref() {
@@ -1019,13 +1237,10 @@ pub extern "C" fn aula_set_solid_color(r: u8, g: u8, b: u8) -> i32 {
                 None => Err("Chưa kết nối bàn phím.".to_string()),
             },
             ConnectionMode::Wireless24G => match st.device.as_ref() {
-                Some(dev) => dongle_send_solid(dev, r, g, b),
+                Some(dev) => dongle_send_per_key(dev, &rgb),
                 None => Err("Chưa kết nối bàn phím.".to_string()),
             },
-            ConnectionMode::VirtualMock => Ok(()),
-            ConnectionMode::BluetoothReadOnly | ConnectionMode::OtherDeviceReadOnly => {
-                Err("Chế độ Bluetooth/thiết bị này chỉ hỗ trợ nhận diện, không hỗ trợ chỉnh RGB.".to_string())
-            }
+            ConnectionMode::VirtualMock | ConnectionMode::UnsupportedMock => Ok(()),
             ConnectionMode::Disconnected => Err("Chưa kết nối bàn phím.".to_string()),
         };
 
@@ -1037,12 +1252,13 @@ pub extern "C" fn aula_set_solid_color(r: u8, g: u8, b: u8) -> i32 {
         mode
     };
 
-    let mut rgb = [[0u8; 3]; MAX_KEYS];
-    for c in rgb.iter_mut().take(ACTIVE_KEY_COUNT) {
-        *c = [r, g, b];
-    }
     start_volatile_static_loop(mode, rgb);
     0
+}
+
+#[no_mangle]
+pub extern "C" fn aula_set_solid_color(r: u8, g: u8, b: u8) -> i32 {
+    aula_set_static_ex(0, 100, r, g, b, r, g, b)
 }
 
 #[no_mangle]
@@ -1056,121 +1272,382 @@ pub extern "C" fn aula_set_per_key_colors(rgb_ptr: *const u8, key_count: i32) ->
     for i in 0..count {
         rgb[i] = [slice[i * 3], slice[i * 3 + 1], slice[i * 3 + 2]];
     }
+    send_static_frame(rgb)
+}
 
-    stop_animation_sync();
-    let mode = {
-        let mut st = state().lock().unwrap();
-        let mode = st.mode;
-        if mode == ConnectionMode::Disconnected {
-            st.set_error("Chưa kết nối bàn phím.");
-            return -1;
+#[no_mangle]
+pub extern "C" fn aula_set_static_ex(
+    color_mode: u8,
+    brightness: u8,
+    r1: u8,
+    g1: u8,
+    b1: u8,
+    r2: u8,
+    g2: u8,
+    b2: u8,
+) -> i32 {
+    let bri = (brightness.clamp(0, 100) as f32) / 100.0;
+    let c1 = [r1, g1, b1];
+    let c2 = [r2, g2, b2];
+    let mut rgb = [[0u8; 3]; MAX_KEYS];
+    for (idx, cell) in rgb.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+        let pos_x = ((idx / 6) as f32 / 15.0).clamp(0.0, 1.0);
+        *cell = sample_color_mode(color_mode, pos_x, 0.0, bri, c1, c2);
+    }
+    send_static_frame(rgb)
+}
+
+fn eval_per_key_effect(base_col: [u8; 3], fx: u8, t: f32, spd: f32, col: f32, idx: usize) -> [u8; 3] {
+    match fx {
+        // 1: Fade In/Out (Breathing)
+        1 => {
+            let s = 0.08 + 0.92 * (0.5 - 0.5 * (t * spd * 1.4).cos());
+            [
+                (base_col[0] as f32 * s) as u8,
+                (base_col[1] as f32 * s) as u8,
+                (base_col[2] as f32 * s) as u8,
+            ]
         }
-        st.virtual_frame = rgb;
-        st.last_packet_hex = format_wired_live_hex(&rgb);
-
-        let res = match mode {
-            ConnectionMode::Wired => match st.device.as_ref() {
-                Some(dev) => wired_send_live_frame(dev, &rgb),
-                None => Err("Chưa kết nối bàn phím.".to_string()),
-            },
-            ConnectionMode::Wireless24G => match st.device.as_ref() {
-                Some(dev) => dongle_send_per_key(dev, &rgb),
-                None => Err("Chưa kết nối bàn phím.".to_string()),
-            },
-            ConnectionMode::VirtualMock => Ok(()),
-            ConnectionMode::BluetoothReadOnly | ConnectionMode::OtherDeviceReadOnly => {
-                Err("Chế độ Bluetooth/thiết bị này chỉ hỗ trợ nhận diện, không hỗ trợ chỉnh RGB.".to_string())
+        // 2: Fade In (Sáng dần)
+        2 => {
+            let s = (t * spd * 0.45) % 1.0;
+            [
+                (base_col[0] as f32 * s) as u8,
+                (base_col[1] as f32 * s) as u8,
+                (base_col[2] as f32 * s) as u8,
+            ]
+        }
+        // 3: Fade Out (Tắt dần)
+        3 => {
+            let s = 1.0 - ((t * spd * 0.45) % 1.0);
+            [
+                (base_col[0] as f32 * s) as u8,
+                (base_col[1] as f32 * s) as u8,
+                (base_col[2] as f32 * s) as u8,
+            ]
+        }
+        // 4: Blink (Nhấp nháy)
+        4 => {
+            let on = ((t * spd * 1.2) % 1.0) < 0.5;
+            if on { base_col } else { [0, 0, 0] }
+        }
+        // 5: Rainbow (Đổi màu đa sắc)
+        5 => {
+            let bri = (base_col[0].max(base_col[1]).max(base_col[2]) as f32) / 255.0;
+            if bri <= 0.01 {
+                [0, 0, 0]
+            } else {
+                hsv_to_rgb(col / 15.0 + t * spd * 0.18, 1.0, bri)
             }
-            ConnectionMode::Disconnected => Err("Chưa kết nối bàn phím.".to_string()),
-        };
-
-        if let Err(e) = res {
-            st.set_error(e);
-            return -1;
         }
-        st.last_error.clear();
-        mode
+        // 6: Twinkle (Lấp lánh)
+        6 => {
+            let phase = pseudo_hash(idx as u32 + 19) * 6.283;
+            let freq = 1.0 + pseudo_hash(idx as u32 + 83) * 2.2;
+            let s = 0.1 + 0.9 * (0.5 + 0.5 * (t * spd * freq + phase).sin()).powf(3.0);
+            [
+                (base_col[0] as f32 * s) as u8,
+                (base_col[1] as f32 * s) as u8,
+                (base_col[2] as f32 * s) as u8,
+            ]
+        }
+        // 7: Strobe (Chớp nhanh)
+        7 => {
+            let cyc = (t * spd * 2.8) % 1.0;
+            let on = cyc < 0.18 || (cyc > 0.30 && cyc < 0.48);
+            if on { base_col } else { [0, 0, 0] }
+        }
+        // 8: Heartbeat (Nhịp đôi lub-dub)
+        8 => {
+            let cyc = (t * spd * 0.8) % 1.0;
+            let p1 = (-((cyc - 0.18) * 14.0).powi(2)).exp();
+            let p2 = 0.75 * (-((cyc - 0.36) * 14.0).powi(2)).exp();
+            let s = (0.08 + 0.92 * (p1 + p2)).clamp(0.0, 1.0);
+            [
+                (base_col[0] as f32 * s) as u8,
+                (base_col[1] as f32 * s) as u8,
+                (base_col[2] as f32 * s) as u8,
+            ]
+        }
+        // 9: Glitch (Nhiễu điện tử)
+        9 => {
+            let tick = (t * spd * 6.0) as u32;
+            let r = pseudo_hash((idx as u32).wrapping_mul(31).wrapping_add(tick));
+            let s = if r < 0.15 { 0.1 } else if r < 0.3 { 0.5 } else { 1.0 };
+            [
+                (base_col[0] as f32 * s) as u8,
+                (base_col[1] as f32 * s) as u8,
+                (base_col[2] as f32 * s) as u8,
+            ]
+        }
+        // 0: Static
+        _ => base_col,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn aula_start_multi_layers(
+    rgb_ptr: *const u8,
+    layer_count: i32,
+    key_count: i32,
+    fx_ptr: *const u8,
+    motion_ptr: *const u8,
+    speed_ptr: *const u8,
+) -> i32 {
+    if rgb_ptr.is_null() || layer_count <= 0 || key_count <= 0 {
+        return -1;
+    }
+    let layers = (layer_count as usize).min(4);
+    let keys = (key_count as usize).min(MAX_KEYS);
+
+    let rgb_slice = unsafe { std::slice::from_raw_parts(rgb_ptr, layers * keys * 3) };
+    let fx_slice = if fx_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(fx_ptr, layers) }
+    };
+    let motion_slice = if motion_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(motion_ptr, layers) }
+    };
+    let speed_slice = if speed_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(speed_ptr, layers) }
     };
 
-    start_volatile_static_loop(mode, rgb);
+    let mut layer_buf = vec![[[0u8; 3]; MAX_KEYS]; layers];
+    let mut layer_fx = vec![0u8; layers];
+    let mut layer_motion = vec![0u8; layers];
+    let mut layer_speed = vec![5u8; layers];
+
+    for l in 0..layers {
+        for k in 0..keys {
+            let off = (l * keys + k) * 3;
+            layer_buf[l][k] = [rgb_slice[off], rgb_slice[off + 1], rgb_slice[off + 2]];
+        }
+        if l < fx_slice.len() {
+            layer_fx[l] = fx_slice[l];
+        }
+        if l < motion_slice.len() {
+            layer_motion[l] = motion_slice[l];
+        }
+        if l < speed_slice.len() {
+            layer_speed[l] = speed_slice[l].clamp(1, 10);
+        }
+    }
+
+    let mode = match ensure_rgb_ready() {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+
+    spawn_frame_worker(mode, move |t, _dt| {
+        let mut frame = [[0u8; 3]; MAX_KEYS];
+
+        for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+            let col = (idx / 6) as i32;
+            let row = (idx % 6) as i32;
+
+            // Priority: Layer 0 (Lớp 1) -> Layer 1 -> Layer 2 -> Layer 3
+            for l in 0..layers {
+                let spd = (layer_speed[l] as f32) * 1.4;
+                let step = (t * spd) as i32;
+                let motion = layer_motion[l];
+
+                let src_idx = match motion {
+                    1 => ((col - step).rem_euclid(16) as usize * 6 + row as usize).min(keys - 1),
+                    2 => ((col + step).rem_euclid(16) as usize * 6 + row as usize).min(keys - 1),
+                    3 => (col as usize * 6 + (row - step).rem_euclid(6) as usize).min(keys - 1),
+                    4 => (col as usize * 6 + (row + step).rem_euclid(6) as usize).min(keys - 1),
+                    6 => {
+                        // Ping-Pong bounce (0..15..0)
+                        let p = step.rem_euclid(30);
+                        let bounce = if p < 15 { p } else { 30 - p };
+                        let sc = (col - bounce).rem_euclid(16) as usize;
+                        (sc * 6 + row as usize).min(keys - 1)
+                    }
+                    _ => idx.min(keys - 1),
+                };
+
+                let base_col = layer_buf[l][src_idx];
+                if base_col == [0, 0, 0] {
+                    continue; // Transparent on this layer -> fall through to lower layer
+                }
+
+                let mut c = eval_per_key_effect(base_col, layer_fx[l], t, spd, col as f32, idx);
+
+                if motion == 5 {
+                    let head = (t * spd * 1.2) % 16.0;
+                    let mut dist = head - (col as f32);
+                    if dist < 0.0 {
+                        dist += 16.0;
+                    }
+                    let trail = if dist < 0.9 {
+                        1.0
+                    } else if dist < 6.5 {
+                        (1.0 - (dist / 6.5)).powf(1.6)
+                    } else {
+                        0.06
+                    };
+                    c = [
+                        (c[0] as f32 * trail) as u8,
+                        (c[1] as f32 * trail) as u8,
+                        (c[2] as f32 * trail) as u8,
+                    ];
+                } else if motion == 7 {
+                    // Raindrop fall mask over the layer's painted keys
+                    let col_seed = pseudo_hash(col as u32 + 41);
+                    let head = (t * spd * (1.2 + col_seed) + col_seed * 8.0) % 7.0;
+                    let mut dist = head - (row as f32);
+                    if dist < 0.0 {
+                        dist += 7.0;
+                    }
+                    let trail = if dist < 3.0 { (1.0 - dist / 3.0).powf(1.5) } else { 0.08 };
+                    c = [
+                        (c[0] as f32 * trail) as u8,
+                        (c[1] as f32 * trail) as u8,
+                        (c[2] as f32 * trail) as u8,
+                    ];
+                }
+
+                *cell = c;
+                break; // Top-most claimed layer wins; lower layers cannot steal this LED
+            }
+        }
+        frame
+    });
     0
 }
 
 #[no_mangle]
-pub extern "C" fn aula_start_animation(
+pub extern "C" fn aula_snow_clear_key(led_idx: i32) -> i32 {
+    if led_idx < 0 || led_idx >= 96 {
+        return -1;
+    }
+    let col = (led_idx as usize) / 6;
+    let row = (led_idx as usize) % 6;
+    if let Ok(mut g) = snow_grid().lock() {
+        g[col][row] = g[col][row].saturating_sub(1);
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn aula_start_effect_ex(
     anim_id: u8,
+    color_mode: u8,
+    direction: u8,
     speed: u8,
     brightness: u8,
-    r: u8,
-    g: u8,
-    b: u8,
+    r1: u8,
+    g1: u8,
+    b1: u8,
+    r2: u8,
+    g2: u8,
+    b2: u8,
 ) -> i32 {
-    stop_animation_sync();
-
-    let mode = {
-        let mut st = state().lock().unwrap();
-        let mode = st.mode;
-        if mode == ConnectionMode::Disconnected
-            || mode == ConnectionMode::BluetoothReadOnly
-            || mode == ConnectionMode::OtherDeviceReadOnly
-            || (mode != ConnectionMode::VirtualMock && st.device.is_none())
-        {
-            st.set_error("Chưa kết nối bàn phím hỗ trợ RGB (Wired USB-C / 2.4GHz / Mock).");
-            return -1;
-        }
-        st.last_error.clear();
-        mode
+    let mode = match ensure_rgb_ready() {
+        Ok(m) => m,
+        Err(e) => return e,
     };
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop_flag.clone();
-    let base_rgb = [r, g, b];
+    let c1 = [r1, g1, b1];
+    let c2 = [r2, g2, b2];
 
-    let handle = thread::spawn(move || {
-        let start = Instant::now();
-        let interval = Duration::from_millis(VIRTUAL_FRAME_INTERVAL_MS); // 45 FPS preview/engine
-        let hw_min_gap = match mode {
-            ConnectionMode::Wired => Duration::from_millis(WIRED_MIN_HW_GAP_MS),
-            ConnectionMode::Wireless24G => Duration::from_millis(DONGLE_MIN_HW_GAP_MS),
-            _ => Duration::ZERO,
-        };
-        let mut last_hw_write = Instant::now() - hw_min_gap;
+    if anim_id == 13 {
+        // Reset snow grid on fresh start
+        if let Ok(mut g) = snow_grid().lock() {
+            *g = [[0u8; 6]; 16];
+        }
+    }
 
-        while !thread_stop.load(Ordering::SeqCst) {
-            let tick_start = Instant::now();
-            let t = start.elapsed().as_secs_f32();
-            let frame = render_animation_frame(anim_id, t, speed, brightness, base_rgb);
+    // Snowfall state (used when anim_id == 13)
+    struct Flake {
+        col: usize,
+        y: f32,
+        spd: f32,
+    }
+    let mut flakes: Vec<Flake> = Vec::new();
+    let mut rng_seed: u32 = 12345;
+    let mut spawn_accum = 0.0f32;
 
-            {
-                let mut guard = state().lock().unwrap();
-                guard.virtual_frame = frame;
-                guard.last_packet_hex = format_wired_live_hex(&frame);
-                if mode == ConnectionMode::VirtualMock {
-                    // Mock mode: render to virtual_frame at full 45 FPS
-                } else if let Some(dev) = guard.device.as_ref() {
-                    if last_hw_write.elapsed() >= hw_min_gap {
-                        last_hw_write = Instant::now();
-                        let _ = match mode {
-                            ConnectionMode::Wired => wired_send_live_frame(dev, &frame),
-                            ConnectionMode::Wireless24G => dongle_send_per_key(dev, &frame),
-                            _ => Ok(()),
-                        };
-                    }
-                } else {
-                    break;
+    spawn_frame_worker(mode, move |t, dt| {
+        if anim_id == 13 {
+            let bri = (brightness.clamp(0, 100) as f32) / 100.0;
+            let spd_mul = 0.35 + (speed.clamp(1, 10) as f32) * 0.22;
+            spawn_accum += dt * (1.8 * spd_mul);
+
+            let mut grid = snow_grid().lock().unwrap();
+
+            if spawn_accum >= 1.0 && flakes.len() < 12 {
+                spawn_accum -= 1.0;
+                rng_seed = rng_seed.wrapping_add(1);
+                let col = (pseudo_hash(rng_seed) * 16.0) as usize % 16;
+                if grid[col][0] < 5 {
+                    rng_seed = rng_seed.wrapping_add(7);
+                    let fspd = (0.7 + pseudo_hash(rng_seed) * 0.8) * spd_mul;
+                    flakes.push(Flake { col, y: 0.0, spd: fspd });
                 }
             }
 
-            let elapsed = tick_start.elapsed();
-            if elapsed < interval {
-                thread::sleep(interval - elapsed);
+            // Advance flakes & accumulate 5 hits per row from bottom (row 5) up to row 0
+            let mut i = 0;
+            while i < flakes.len() {
+                flakes[i].y += flakes[i].spd * dt;
+                let col = flakes[i].col;
+                let landing = (0..6).rev().find(|&r| grid[col][r] < 5);
+                if let Some(target_row) = landing {
+                    if flakes[i].y >= target_row as f32 {
+                        grid[col][target_row] = (grid[col][target_row] + 1).min(5);
+                        flakes.remove(i);
+                        continue;
+                    }
+                } else {
+                    flakes.remove(i);
+                    continue;
+                }
+                i += 1;
             }
+
+            let mut out = [[0u8; 3]; MAX_KEYS];
+            for (idx, cell) in out.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                let col = idx / 6;
+                let row = idx % 6;
+                let acc_level = (grid[col][row] as f32) / 5.0; // 0.0, 0.2, 0.4, 0.6, 0.8, 1.0
+
+                let mut flake_glow = 0.0f32;
+                for fl in &flakes {
+                    if fl.col == col {
+                        let d = (fl.y - row as f32).abs();
+                        if d < 0.85 {
+                            flake_glow = flake_glow.max(1.0 - d);
+                        }
+                    }
+                }
+
+                let level = (acc_level + flake_glow * 0.85).clamp(0.0, 1.0);
+                let snow_base = if color_mode == 2 {
+                    [215, 238, 255] // Crisp icy white-blue in Colorful mode
+                } else if color_mode == 1 {
+                    lerp_rgb(c1, c2, (row as f32) / 5.0)
+                } else {
+                    c1
+                };
+                *cell = [
+                    (snow_base[0] as f32 * bri * level) as u8,
+                    (snow_base[1] as f32 * bri * level) as u8,
+                    (snow_base[2] as f32 * bri * level) as u8,
+                ];
+            }
+            out
+        } else {
+            render_animation_frame_ex(
+                anim_id, color_mode, direction, t, speed, brightness, c1, c2,
+            )
         }
     });
-
-    let mut anim = anim_state().lock().unwrap();
-    anim.stop_flag = stop_flag;
-    anim.thread = Some(handle);
     0
 }
 
@@ -1280,6 +1757,7 @@ pub extern "C" fn aula_poll_now_playing_thumbnail(
 pub extern "C" fn aula_start_audio_gradient(
     style: u8,
     grad_dir: u8,
+    color_mode: u8,
     sensitivity: u8,
     brightness: u8,
     r1: u8,
@@ -1289,78 +1767,42 @@ pub extern "C" fn aula_start_audio_gradient(
     g2: u8,
     b2: u8,
 ) -> i32 {
-    stop_animation_sync();
-
-    let mode = {
-        let mut st = state().lock().unwrap();
-        let mode = st.mode;
-        if mode == ConnectionMode::Disconnected
-            || mode == ConnectionMode::BluetoothReadOnly
-            || mode == ConnectionMode::OtherDeviceReadOnly
-            || (mode != ConnectionMode::VirtualMock && st.device.is_none())
-        {
-            st.set_error("Chưa kết nối bàn phím hỗ trợ RGB (Wired USB-C / 2.4GHz / Mock).");
-            return -1;
-        }
-        st.last_error.clear();
-        mode
+    let mode = match ensure_rgb_ready() {
+        Ok(m) => m,
+        Err(e) => return e,
     };
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let thread_stop = stop_flag.clone();
     let c1 = [r1, g1, b1];
     let c2 = [r2, g2, b2];
 
-    let handle = thread::spawn(move || {
-        // Keep WASAPI loopback stream alive inside this worker thread
-        let _audio_stream = spawn_wasapi_loopback(thread_stop.clone(), sensitivity);
-        let start = Instant::now();
-        let interval = Duration::from_millis(VIRTUAL_FRAME_INTERVAL_MS); // 45 FPS preview/engine
-        let hw_min_gap = match mode {
-            ConnectionMode::Wired => Duration::from_millis(WIRED_MIN_HW_GAP_MS),
-            ConnectionMode::Wireless24G => Duration::from_millis(DONGLE_MIN_HW_GAP_MS),
-            _ => Duration::ZERO,
-        };
-        let mut last_hw_write = Instant::now() - hw_min_gap;
+    spawn_frame_worker_with_init(mode, move |thread_stop| {
+        let _audio_stream = spawn_wasapi_loopback(thread_stop, sensitivity);
+        let mut smooth_lvl = 0.0f32;
+        let mut smooth_bands = [0.0f32; 16];
+        move |t, dt| {
+            let _keep_alive = &_audio_stream;
+            let target_lvl = get_audio_level();
+            let alpha_lvl = if target_lvl > smooth_lvl {
+                1.0 - (-dt * 45.0).exp()
+            } else {
+                1.0 - (-dt * 11.5).exp()
+            };
+            smooth_lvl += (target_lvl - smooth_lvl) * alpha_lvl;
 
-        while !thread_stop.load(Ordering::SeqCst) {
-            let tick_start = Instant::now();
-            let t = start.elapsed().as_secs_f32();
-            let lvl = get_audio_level();
-            let bands = get_spectrum_bands();
-            let frame = render_audio_gradient_frame(style, grad_dir, t, lvl, &bands, brightness, c1, c2);
-
-            {
-                let mut guard = state().lock().unwrap();
-                guard.virtual_frame = frame;
-                guard.last_packet_hex = format_wired_live_hex(&frame);
-                if mode == ConnectionMode::VirtualMock {
-                    // Mock mode: render to virtual_frame at full 45 FPS
-                } else if let Some(dev) = guard.device.as_ref() {
-                    if last_hw_write.elapsed() >= hw_min_gap {
-                        last_hw_write = Instant::now();
-                        let _ = match mode {
-                            ConnectionMode::Wired => wired_send_live_frame(dev, &frame),
-                            ConnectionMode::Wireless24G => dongle_send_per_key(dev, &frame),
-                            _ => Ok(()),
-                        };
-                    }
+            let raw_bands = get_spectrum_bands();
+            for b in 0..16 {
+                let a = if raw_bands[b] > smooth_bands[b] {
+                    1.0 - (-dt * 45.0).exp()
                 } else {
-                    break;
-                }
+                    1.0 - (-dt * 12.0).exp()
+                };
+                smooth_bands[b] += (raw_bands[b] - smooth_bands[b]) * a;
             }
 
-            let elapsed = tick_start.elapsed();
-            if elapsed < interval {
-                thread::sleep(interval - elapsed);
-            }
+            render_audio_gradient_frame(
+                style, grad_dir, color_mode, t, smooth_lvl, &smooth_bands, brightness, c1, c2,
+            )
         }
-        set_audio_level(0.0);
-        set_spectrum_bands(&[0.0f32; 16]);
     });
-
-    let mut anim = anim_state().lock().unwrap();
-    anim.stop_flag = stop_flag;
-    anim.thread = Some(handle);
     0
 }

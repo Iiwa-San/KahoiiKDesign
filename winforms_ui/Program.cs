@@ -1,6 +1,8 @@
 using System;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Kahoii K Design")]
@@ -17,20 +19,85 @@ namespace AulaRgbApp
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibrary(string lpFileName);
+
+        private static void EnsureNativeDllLoaded()
+        {
+            string localDll = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "aula_rgb.dll");
+            if (File.Exists(localDll)) return;
+
+            try
+            {
+                using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("aula_rgb.dll"))
+                {
+                    if (stream == null) return;
+                    string cacheDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "KahoiiKDesign",
+                        "bin");
+                    Directory.CreateDirectory(cacheDir);
+                    string cachedDll = Path.Combine(cacheDir, "aula_rgb.dll");
+
+                    bool needWrite = !File.Exists(cachedDll) || new FileInfo(cachedDll).Length != stream.Length;
+                    if (needWrite)
+                    {
+                        using (var fs = new FileStream(cachedDll, FileMode.Create, FileAccess.Write, FileShare.Read))
+                        {
+                            stream.CopyTo(fs);
+                        }
+                    }
+                    LoadLibrary(cachedDll);
+                }
+            }
+            catch { }
+        }
+
         [STAThread]
         private static void Main()
         {
-            SetProcessDPIAware();
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            RustBridge.aula_init();
-            try
+            using (var mutex = new Mutex(true, "Local\\KahoiiKDesign_SingleInstance", out bool createdNew))
+            using (var wakeupEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\KahoiiKDesign_Wakeup"))
             {
-                Application.Run(new MainForm());
-            }
-            finally
-            {
-                RustBridge.aula_shutdown();
+                if (!createdNew)
+                {
+                    wakeupEvent.Set();
+                    return;
+                }
+
+                SetProcessDPIAware();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                EnsureNativeDllLoaded();
+                RustBridge.aula_init();
+                try
+                {
+                    var form = new MainForm();
+                    using (var stopEvent = new ManualResetEvent(false))
+                    {
+                        var listener = new Thread(() =>
+                        {
+                            var handles = new WaitHandle[] { stopEvent, wakeupEvent };
+                            while (WaitHandle.WaitAny(handles) == 1)
+                            {
+                                if (form.IsHandleCreated && !form.IsDisposed)
+                                {
+                                    try { form.BeginInvoke((Action)(() => form.WakeupFromTray())); }
+                                    catch { }
+                                }
+                            }
+                        })
+                        { IsBackground = true };
+                        listener.Start();
+
+                        Application.Run(form);
+                        stopEvent.Set();
+                    }
+                }
+                finally
+                {
+                    RustBridge.aula_shutdown();
+                }
             }
         }
     }

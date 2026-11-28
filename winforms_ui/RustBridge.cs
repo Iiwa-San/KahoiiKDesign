@@ -10,8 +10,7 @@ namespace AulaRgbApp
         Wired = 1,
         Wireless24G = 2,
         VirtualMock = 3,
-        BluetoothReadOnly = 4,
-        OtherDeviceReadOnly = 5
+        UnsupportedMock = 4
     }
 
     internal static class RustBridge
@@ -55,7 +54,34 @@ namespace AulaRgbApp
         public static extern int aula_set_solid_color(byte r, byte g, byte b);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_set_static_ex(
+            byte colorMode, byte brightness,
+            byte r1, byte g1, byte b1,
+            byte r2, byte g2, byte b2);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_snow_clear_key(int ledIdx);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_start_effect_ex(
+            byte animId, byte colorMode, byte direction, byte speed, byte brightness,
+            byte r1, byte g1, byte b1,
+            byte r2, byte g2, byte b2);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_set_per_key_colors(byte[] rgbData, int keyCount);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_start_custom_scroll(byte[] rgbData, int keyCount, byte scrollMode, byte speed);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_start_per_key_layers(
+            byte[] rgbData, byte[] fxData, int keyCount, byte scrollMode, byte speed);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int aula_start_multi_layers(
+            byte[] rgbData, int layerCount, int keyCount,
+            byte[] fxData, byte[] motionData, byte[] speedData);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_start_animation(byte animId, byte speed, byte brightness, byte r, byte g, byte b);
@@ -68,7 +94,7 @@ namespace AulaRgbApp
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_start_audio_gradient(
-            byte style, byte gradDir, byte sensitivity, byte brightness,
+            byte style, byte gradDir, byte colorMode, byte sensitivity, byte brightness,
             byte r1, byte g1, byte b1,
             byte r2, byte g2, byte b2);
 

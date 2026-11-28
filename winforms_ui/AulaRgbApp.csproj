@@ -48,6 +48,9 @@
     <EmbeddedResource Include="..\Sources\logo\logo_wordmark.png">
       <LogicalName>logo_wordmark.png</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="..\rust_backend\target\release\aula_rgb.dll">
+      <LogicalName>aula_rgb.dll</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>
