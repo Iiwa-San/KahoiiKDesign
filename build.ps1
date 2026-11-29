@@ -3,13 +3,13 @@ $ErrorActionPreference = "Stop"
 Stop-Process -Name "AulaRgbApp","KahoiiKDesign" -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 200
 
-$env:RUSTUP_HOME = "D:\Rust\rustup"
-$env:CARGO_HOME = "D:\Rust\cargo"
-$mingwBin = Get-ChildItem "D:\Rust\mingw64" -Recurse -Filter "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DirectoryName
+$env:RUSTUP_HOME = "E:\Rust\rustup"
+$env:CARGO_HOME = "E:\Rust\cargo"
+$mingwBin = Get-ChildItem "E:\Rust\mingw64" -Recurse -Filter "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DirectoryName
 if ($mingwBin) {
-    $env:Path = "D:\Rust\cargo\bin;$mingwBin;$env:Path"
+    $env:Path = "E:\Rust\cargo\bin;$mingwBin;$env:Path"
 } else {
-    $env:Path = "D:\Rust\cargo\bin;$env:Path"
+    $env:Path = "E:\Rust\cargo\bin;$env:Path"
 }
 
 Write-Host "[1/3] Building Rust backend (aula_rgb.dll)..." -ForegroundColor Cyan
@@ -19,7 +19,15 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 
 Write-Host "[2/3] Building C# WinForms UI (KahoiiKDesign.exe)..." -ForegroundColor Cyan
-$msbuild = "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe"
+$msbuild = @(
+    "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe",
+    "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe",
+    "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\MSBuild\Current\Bin\MSBuild.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $msbuild) {
+    $msbuild = Get-Command msbuild -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+}
+if (-not $msbuild) { Write-Error "MSBuild.exe not found"; exit 1 }
 & $msbuild "$PSScriptRoot\winforms_ui\AulaRgbApp.csproj" /p:Configuration=Release /p:Platform=x64 /v:minimal
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

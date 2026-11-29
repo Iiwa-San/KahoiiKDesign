@@ -160,6 +160,7 @@ fn snow_grid() -> &'static Mutex<[[u8; 6]; 16]> {
 }
 
 fn stop_animation_sync() {
+    ACTIVE_INTERACTIVE_MODE.store(0, Ordering::Relaxed);
     let handle = {
         let mut anim = anim_state().lock().unwrap();
         anim.stop_flag.store(true, Ordering::SeqCst);
@@ -253,7 +254,7 @@ fn wired_send_live_frame(dev: &HidDevice, rgb: &[[u8; 3]; MAX_KEYS]) -> Result<(
         .map_err(|e| format!("send_feature_report(0x08) failed: {e}"))
 }
 
-// ---------------- Sonix 65-byte Feature Report (AULA S75 PRO 0C45:800A / 05AC:024F) ----------------
+// ---------------- Sonix 65-byte Feature Report (AULA S75 PRO 0C45:800A) ----------------
 
 const SONIX_S75PRO_VID: u16 = 0x0C45;
 const SONIX_S75PRO_PID: u16 = 0x800A;
@@ -1242,14 +1243,6 @@ fn probe_dongle(api: &HidApi) -> Option<(HidDevice, String, HwProtocol)> {
                 return Some((dev, format!("{prod} (2.4GHz Receiver)"), HwProtocol::Compx20));
             }
         }
-        if info.vendor_id() == SONIX_S75PRO_DONGLE_VID
-            && info.product_id() == SONIX_S75PRO_DONGLE_PID
-            && info.usage_page() == SONIX_USAGE_PAGE
-        {
-            if let Ok(dev) = info.open_device(api) {
-                return Some((dev, "AULA S75 PRO (2.4GHz Receiver)".to_string(), HwProtocol::Sonix65));
-            }
-        }
     }
     None
 }
@@ -1266,6 +1259,10 @@ fn probe_unsupported_keyboard(api: &HidApi) -> Option<String> {
         // Skip internal laptop keyboard/ITE RGB controller
         if vid == 0x048D || vid == 0x04F3 || vid == 0x00FF {
             continue;
+        }
+        // AULA S75 PRO 2.4GHz Receiver (temporarily treated as unsupported / virtual preview only)
+        if vid == SONIX_S75PRO_DONGLE_VID && pid == SONIX_S75PRO_DONGLE_PID && info.usage_page() == 0x01 && info.usage() == 0x06 {
+            return Some("AULA S75 PRO (2.4GHz Receiver - 05AC:024F)".to_string());
         }
         // AULA Bluetooth
         if vid == 0x3554 && (pid == 0xFA07 || pid == 0xFA08) {
@@ -1297,6 +1294,11 @@ fn probe_unsupported_keyboard(api: &HidApi) -> Option<String> {
 #[no_mangle]
 pub extern "C" fn aula_init() -> i32 {
     if !CONFLICT_WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+        let initial = detect_vendor_app_process();
+        if let Ok(mut name_guard) = VENDOR_CONFLICT_NAME.get_or_init(|| Mutex::new(String::new())).lock() {
+            *name_guard = initial.clone().unwrap_or_default();
+        }
+        VENDOR_CONFLICT_FLAG.store(initial.is_some(), Ordering::Relaxed);
         thread::spawn(|| loop {
             let found = detect_vendor_app_process();
             if let Ok(mut name_guard) = VENDOR_CONFLICT_NAME.get_or_init(|| Mutex::new(String::new())).lock() {
@@ -1306,6 +1308,7 @@ pub extern "C" fn aula_init() -> i32 {
             thread::sleep(Duration::from_millis(2000));
         });
     }
+    start_raw_input_listener();
     let mut st = state().lock().unwrap();
     match HidApi::new() {
         Ok(api) => {
@@ -1320,15 +1323,47 @@ pub extern "C" fn aula_init() -> i32 {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn aula_shutdown() {
-    stop_animation_sync();
-    let mut st = state().lock().unwrap();
+fn restore_default_lighting_if_needed(st: &DeviceState) {
     if st.hw_protocol == HwProtocol::Sonix65 {
         if let Some(dev) = st.device.as_ref() {
             sonix_restore_default_lighting(dev);
         }
     }
+}
+
+fn apply_vendor_conflict_hint(st: &mut DeviceState) {
+    if let Some(proc_name) = detect_vendor_app_process() {
+        st.set_error(format!(
+            "Xung đột: App hãng ({proc_name}) đang chạy! Hãy tắt hẳn app hãng (kể cả dưới khay hệ thống) để tránh xung đột LED."
+        ));
+    } else {
+        st.last_error.clear();
+    }
+}
+
+fn stop_on_vendor_conflict(mode: ConnectionMode) -> bool {
+    if (mode != ConnectionMode::Wired && mode != ConnectionMode::Wireless24G)
+        || !VENDOR_CONFLICT_FLAG.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let proc_name = VENDOR_CONFLICT_NAME
+        .get()
+        .and_then(|m| m.lock().ok().map(|s| s.clone()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Vendor App".to_string());
+    let mut guard = state().lock().unwrap();
+    guard.set_error(format!(
+        "Đã tự dừng do phát hiện app hãng ({proc_name}) đang chạy!"
+    ));
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn aula_shutdown() {
+    stop_animation_sync();
+    let mut st = state().lock().unwrap();
+    restore_default_lighting_if_needed(&st);
     st.device = None;
     st.api = None;
     st.hw_protocol = HwProtocol::None;
@@ -1373,7 +1408,7 @@ pub extern "C" fn aula_connect() -> i32 {
         st.mode = ConnectionMode::Wired;
         st.hw_protocol = proto;
         st.device_name = name;
-        st.last_error.clear();
+        apply_vendor_conflict_hint(&mut st);
         return ConnectionMode::Wired as i32;
     }
 
@@ -1382,7 +1417,7 @@ pub extern "C" fn aula_connect() -> i32 {
         st.mode = ConnectionMode::Wireless24G;
         st.hw_protocol = proto;
         st.device_name = name;
-        st.last_error.clear();
+        apply_vendor_conflict_hint(&mut st);
         return ConnectionMode::Wireless24G as i32;
     }
 
@@ -1440,6 +1475,8 @@ pub extern "C" fn aula_get_frame_buffer(out_ptr: *mut u8, key_count: i32) -> i32
 
 const VENDOR_APP_KEYWORDS: &[&str] = &[
     "aula",
+    "devicedriver",
+    "s75pro",
     "oemdrv",
     "bykeyboard",
     "bytech",
@@ -1620,17 +1657,7 @@ where
         let mut consecutive_hw_errors: u8 = 0;
 
         while !thread_stop.load(Ordering::SeqCst) {
-            if (mode == ConnectionMode::Wired || mode == ConnectionMode::Wireless24G)
-                && VENDOR_CONFLICT_FLAG.load(Ordering::Relaxed)
-            {
-                let proc_name = VENDOR_CONFLICT_NAME
-                    .get()
-                    .and_then(|m| m.lock().ok().map(|s| s.clone()))
-                    .unwrap_or_else(|| "Vendor App".to_string());
-                let mut guard = state().lock().unwrap();
-                guard.set_error(format!(
-                    "Đã tự dừng do phát hiện app hãng ({proc_name}) đang chạy!"
-                ));
+            if stop_on_vendor_conflict(mode) {
                 break;
             }
             let tick_start = Instant::now();
@@ -1672,11 +1699,7 @@ where
 pub extern "C" fn aula_disconnect() {
     stop_animation_sync();
     let mut st = state().lock().unwrap();
-    if st.hw_protocol == HwProtocol::Sonix65 {
-        if let Some(dev) = st.device.as_ref() {
-            sonix_restore_default_lighting(dev);
-        }
-    }
+    restore_default_lighting_if_needed(&st);
     st.device = None;
     st.hw_protocol = HwProtocol::None;
     st.mode = ConnectionMode::Disconnected;
@@ -1745,6 +1768,9 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
         let refresh_interval = Duration::from_millis(500);
         let mut consecutive_hw_errors: u8 = 0;
         while !thread_stop.load(Ordering::SeqCst) {
+            if stop_on_vendor_conflict(mode) {
+                break;
+            }
             {
                 let mut guard = state().lock().unwrap();
                 guard.virtual_frame = rgb;
@@ -2071,15 +2097,331 @@ pub extern "C" fn aula_start_multi_layers(
     0
 }
 
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: isize,
+    h_icon: isize,
+    h_cursor: isize,
+    hbr_background: isize,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+struct WinMsg {
+    hwnd: isize,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+#[repr(C)]
+struct RawInputDevice {
+    us_usage_page: u16,
+    us_usage: u16,
+    dw_flags: u32,
+    hwnd_target: isize,
+}
+
+#[repr(C)]
+struct RawInputHeader {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: isize,
+    w_param: usize,
+}
+
+#[repr(C)]
+struct RawKeyboard {
+    make_code: u16,
+    flags: u16,
+    reserved: u16,
+    vkey: u16,
+    message: u32,
+    extra_information: u32,
+}
+
+#[repr(C)]
+struct RawInputKeyboardData {
+    header: RawInputHeader,
+    keyboard: RawKeyboard,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: isize,
+        h_menu: isize,
+        h_instance: isize,
+        lp_param: *const u8,
+    ) -> isize;
+    fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn GetMessageW(lp_msg: *mut WinMsg, h_wnd: isize, msg_filter_min: u32, msg_filter_max: u32) -> i32;
+    fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
+    fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
+    fn RegisterRawInputDevices(p_raw_input_devices: *const RawInputDevice, ui_num_devices: u32, cb_size: u32) -> i32;
+    fn GetRawInputData(
+        h_raw_input: isize,
+        ui_command: u32,
+        p_data: *mut u8,
+        pcb_size: *mut u32,
+        cb_size_header: u32,
+    ) -> u32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+}
+
+static RAW_INPUT_STARTED: AtomicBool = AtomicBool::new(false);
+static RAW_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_INTERACTIVE_MODE: AtomicU32 = AtomicU32::new(0);
 static REACTIVE_PULSES: OnceLock<Mutex<Vec<(f32, f32, f32)>>> = OnceLock::new();
+static RAW_PRESSED_SLOTS: OnceLock<Mutex<[bool; 512]>> = OnceLock::new();
 
 fn reactive_pulses() -> &'static Mutex<Vec<(f32, f32, f32)>> {
     REACTIVE_PULSES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn scancode_to_led(make_code: u16, e0: bool) -> Option<usize> {
+    if e0 {
+        match make_code {
+            0x53 => Some(78), // Del
+            0x47 => Some(91), // Home
+            0x49 => Some(92), // PgUp
+            0x51 => Some(93), // PgDn
+            0x4F => Some(94), // End
+            0x48 => Some(82), // Up
+            0x5B => Some(11), // LWin
+            0x38 => Some(59), // RAlt
+            0x1D => Some(71), // RCtrl
+            0x5D => Some(71), // Menu fallback
+            0x4B => Some(77), // Left
+            0x50 => Some(83), // Down
+            0x4D => Some(89), // Right
+            _ => None,
+        }
+    } else {
+        match make_code {
+            // Row 0
+            0x01 => Some(0),  // Esc
+            0x3B => Some(6),  // F1
+            0x3C => Some(12), // F2
+            0x3D => Some(18), // F3
+            0x3E => Some(24), // F4
+            0x3F => Some(30), // F5
+            0x40 => Some(36), // F6
+            0x41 => Some(42), // F7
+            0x42 => Some(48), // F8
+            0x43 => Some(54), // F9
+            0x44 => Some(60), // F10
+            0x57 => Some(66), // F11
+            0x58 => Some(72), // F12
+            // Row 1
+            0x29 => Some(1),  // `~
+            0x02 => Some(7),  // 1
+            0x03 => Some(13), // 2
+            0x04 => Some(19), // 3
+            0x05 => Some(25), // 4
+            0x06 => Some(31), // 5
+            0x07 => Some(37), // 6
+            0x08 => Some(43), // 7
+            0x09 => Some(49), // 8
+            0x0A => Some(55), // 9
+            0x0B => Some(61), // 0
+            0x0C => Some(67), // -
+            0x0D => Some(73), // =
+            0x0E => Some(79), // Backspace
+            // Row 2
+            0x0F => Some(2),  // Tab
+            0x10 => Some(8),  // Q
+            0x11 => Some(14), // W
+            0x12 => Some(20), // E
+            0x13 => Some(26), // R
+            0x14 => Some(32), // T
+            0x15 => Some(38), // Y
+            0x16 => Some(44), // U
+            0x17 => Some(50), // I
+            0x18 => Some(56), // O
+            0x19 => Some(62), // P
+            0x1A => Some(68), // [
+            0x1B => Some(74), // ]
+            0x2B => Some(80), // \
+            // Row 3
+            0x3A => Some(3),  // CapsLock
+            0x1E => Some(9),  // A
+            0x1F => Some(15), // S
+            0x20 => Some(21), // D
+            0x21 => Some(27), // F
+            0x22 => Some(33), // G
+            0x23 => Some(39), // H
+            0x24 => Some(45), // J
+            0x25 => Some(51), // K
+            0x26 => Some(57), // L
+            0x27 => Some(63), // ;
+            0x28 => Some(69), // '
+            0x1C => Some(81), // Enter
+            // Row 4
+            0x2A => Some(4),  // LShift
+            0x2C => Some(10), // Z
+            0x2D => Some(16), // X
+            0x2E => Some(22), // C
+            0x2F => Some(28), // V
+            0x30 => Some(34), // B
+            0x31 => Some(40), // N
+            0x32 => Some(46), // M
+            0x33 => Some(52), // ,
+            0x34 => Some(58), // .
+            0x35 => Some(64), // /
+            0x36 => Some(76), // RShift
+            // Row 5
+            0x1D => Some(5),  // LCtrl
+            0x38 => Some(17), // LAlt
+            0x39 => Some(35), // Space
+            _ => None,
+        }
+    }
+}
+
+fn vk_to_led(vkey: u16) -> Option<usize> {
+    if vkey == 0 || vkey == 0xE5 || vkey == 0xE7 || vkey == 0xFF {
+        return None;
+    }
+    let vk_i32 = vkey as i32;
+    VK_TO_LED.iter().find(|&&(vk, _)| vk == vk_i32).map(|&(_, led)| led)
+}
+
+fn handle_physical_key_down(led_idx: usize) {
+    match ACTIVE_INTERACTIVE_MODE.load(Ordering::Relaxed) {
+        13 => snow_clear_on_key(led_idx),
+        14 | 15 | 16 => push_reactive_pulse(led_idx),
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn raw_input_wndproc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+    const WM_INPUT: u32 = 0x00FF;
+    const RID_INPUT: u32 = 0x10000003;
+    const RIM_TYPEKEYBOARD: u32 = 1;
+    const RI_KEY_BREAK: u16 = 0x01;
+    const RI_KEY_E0: u16 = 0x02;
+
+    if msg == WM_INPUT {
+        let mut pkt: RawInputKeyboardData = std::mem::zeroed();
+        let mut size = std::mem::size_of::<RawInputKeyboardData>() as u32;
+        let hdr_size = std::mem::size_of::<RawInputHeader>() as u32;
+        let copied = GetRawInputData(
+            l_param,
+            RID_INPUT,
+            (&mut pkt as *mut RawInputKeyboardData) as *mut u8,
+            &mut size,
+            hdr_size,
+        );
+        if copied != u32::MAX
+            && pkt.header.dw_type == RIM_TYPEKEYBOARD
+            && pkt.header.h_device != 0
+            && pkt.keyboard.make_code != 0
+            && pkt.keyboard.make_code < 256
+            && pkt.keyboard.vkey != 0xFF
+        {
+            let is_break = (pkt.keyboard.flags & RI_KEY_BREAK) != 0;
+            let is_e0 = (pkt.keyboard.flags & RI_KEY_E0) != 0;
+            let slot = ((is_e0 as usize) << 8) | (pkt.keyboard.make_code as usize);
+
+            if let Ok(mut pressed) = RAW_PRESSED_SLOTS.get_or_init(|| Mutex::new([false; 512])).lock() {
+                if is_break {
+                    pressed[slot] = false;
+                } else if !pressed[slot] {
+                    pressed[slot] = true;
+                    drop(pressed);
+                    if let Some(led_idx) = scancode_to_led(pkt.keyboard.make_code, is_e0)
+                        .or_else(|| vk_to_led(pkt.keyboard.vkey))
+                    {
+                        handle_physical_key_down(led_idx);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+fn start_raw_input_listener() {
+    if RAW_INPUT_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(|| unsafe {
+        const HWND_MESSAGE: isize = -3;
+        const RIDEV_INPUTSINK: u32 = 0x00000100;
+
+        let class_name: Vec<u16> = "AulaRawInputSink\0".encode_utf16().collect();
+        let h_inst = GetModuleHandleW(std::ptr::null());
+        let wc = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: Some(raw_input_wndproc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            0,
+            h_inst,
+            std::ptr::null(),
+        );
+        if hwnd == 0 {
+            return;
+        }
+        let rid = RawInputDevice {
+            us_usage_page: 0x01,
+            us_usage: 0x06,
+            dw_flags: RIDEV_INPUTSINK,
+            hwnd_target: hwnd,
+        };
+        if RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RawInputDevice>() as u32) == 0 {
+            return;
+        }
+        RAW_INPUT_ACTIVE.store(true, Ordering::Relaxed);
+        let mut msg: WinMsg = std::mem::zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        RAW_INPUT_ACTIVE.store(false, Ordering::Relaxed);
+    });
 }
 
 const VK_TO_LED: &[(i32, usize)] = &[
@@ -2130,16 +2472,20 @@ pub extern "C" fn aula_trigger_reactive_key(led_idx: i32) -> i32 {
     0
 }
 
+fn snow_clear_on_key(led_idx: usize) {
+    let col = (led_idx / 6).min(15);
+    let row = led_idx % 6;
+    if let Ok(mut g) = snow_grid().lock() {
+        g[col][row] = g[col][row].saturating_sub(1);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn aula_snow_clear_key(led_idx: i32) -> i32 {
     if led_idx < 0 || led_idx >= 96 {
         return -1;
     }
-    let col = (led_idx as usize) / 6;
-    let row = (led_idx as usize) % 6;
-    if let Ok(mut g) = snow_grid().lock() {
-        g[col][row] = g[col][row].saturating_sub(1);
-    }
+    snow_clear_on_key(led_idx as usize);
     0
 }
 
@@ -2170,10 +2516,14 @@ pub extern "C" fn aula_start_effect_ex(
         if let Ok(mut g) = snow_grid().lock() {
             *g = [[0u8; 6]; 16];
         }
+        ACTIVE_INTERACTIVE_MODE.store(13, Ordering::Relaxed);
     } else if (14..=16).contains(&anim_id) {
         if let Ok(mut q) = reactive_pulses().lock() {
             q.clear();
         }
+        ACTIVE_INTERACTIVE_MODE.store(anim_id as u32, Ordering::Relaxed);
+    } else {
+        ACTIVE_INTERACTIVE_MODE.store(0, Ordering::Relaxed);
     }
 
     let mut prev_vk_down = vec![false; VK_TO_LED.len()];
@@ -2185,11 +2535,36 @@ pub extern "C" fn aula_start_effect_ex(
         spd: f32,
     }
     let mut flakes: Vec<Flake> = Vec::new();
-    let mut rng_seed: u32 = 12345;
+    let mut rng_seed: u32 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
+        .unwrap_or(12345);
     let mut spawn_accum = 0.0f32;
+
+    // Water Droplet state (used when anim_id == 26)
+    struct WaterDrop {
+        x: f32,
+        y: f32,
+        age: f32,
+        max_r: f32,
+        hue: f32,
+    }
+    let mut drops: Vec<WaterDrop> = Vec::new();
+    let mut next_drop_in = 0.05f32;
+    let mut burst_left: u8 = 0;
+    let mut last_drop_vk_idx: usize = usize::MAX;
 
     spawn_frame_worker(mode, move |t, dt| {
         if anim_id == 13 {
+            if !RAW_INPUT_ACTIVE.load(Ordering::Relaxed) {
+                for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
+                    let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+                    if down && !prev_vk_down[i] {
+                        snow_clear_on_key(led_idx);
+                    }
+                    prev_vk_down[i] = down;
+                }
+            }
             let bri = (brightness.clamp(0, 100) as f32) / 100.0;
             let spd_mul = 0.35 + (speed.clamp(1, 10) as f32) * 0.22;
             spawn_accum += dt * (1.8 * spd_mul);
@@ -2258,13 +2633,14 @@ pub extern "C" fn aula_start_effect_ex(
             }
             out
         } else if (14..=16).contains(&anim_id) {
-            // Poll real keystrokes globally (works even when minimized)
-            for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
-                let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
-                if down && !prev_vk_down[i] {
-                    push_reactive_pulse(led_idx);
+            if !RAW_INPUT_ACTIVE.load(Ordering::Relaxed) {
+                for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
+                    let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+                    if down && !prev_vk_down[i] {
+                        push_reactive_pulse(led_idx);
+                    }
+                    prev_vk_down[i] = down;
                 }
-                prev_vk_down[i] = down;
             }
 
             let bri = (brightness.clamp(0, 100) as f32) / 100.0;
@@ -2337,6 +2713,125 @@ pub extern "C" fn aula_start_effect_ex(
                     (base[0] as f32 * bri * level) as u8,
                     (base[1] as f32 * bri * level) as u8,
                     (base[2] as f32 * bri * level) as u8,
+                ];
+            }
+            out
+        } else if anim_id == 26 {
+            let bri = (brightness.clamp(0, 100) as f32) / 100.0;
+            let spd_mul = 0.28 + (speed.clamp(1, 10) as f32) * 0.11;
+            let max_age = 2.45 / spd_mul.max(0.35);
+            next_drop_in -= dt;
+
+            if next_drop_in <= 0.0 && drops.len() < 4 {
+                rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let mut vk_i = (pseudo_hash(rng_seed) * VK_TO_LED.len() as f32) as usize % VK_TO_LED.len();
+                if vk_i == last_drop_vk_idx {
+                    vk_i = (vk_i + 7) % VK_TO_LED.len();
+                }
+                last_drop_vk_idx = vk_i;
+                let led_idx = VK_TO_LED[vk_i].1;
+                let col_idx = (led_idx / 6).min(15);
+                let row_idx = led_idx % 6;
+
+                rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let max_r = 5.5 + pseudo_hash(rng_seed) * 4.5;
+                rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let hue = 0.48 + pseudo_hash(rng_seed) * 0.36;
+
+                drops.push(WaterDrop {
+                    x: physical_col_x(col_idx, row_idx),
+                    y: row_idx as f32,
+                    age: 0.0,
+                    max_r,
+                    hue,
+                });
+
+                // Occasional natural 1-or-2 droplet cadence separated by calm pauses
+                if burst_left > 0 {
+                    burst_left -= 1;
+                    rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    next_drop_in = (1.35 + pseudo_hash(rng_seed) * 2.15) / spd_mul.max(0.35);
+                } else {
+                    rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if pseudo_hash(rng_seed) > 0.62 {
+                        burst_left = 1;
+                        rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        next_drop_in = (0.30 + pseudo_hash(rng_seed) * 0.40) / spd_mul.max(0.35);
+                    } else {
+                        rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        next_drop_in = (1.35 + pseudo_hash(rng_seed) * 2.15) / spd_mul.max(0.35);
+                    }
+                }
+            }
+
+            for d in drops.iter_mut() {
+                d.age += dt;
+            }
+            drops.retain(|d| d.age <= max_age);
+
+            let mut out = [[0u8; 3]; MAX_KEYS];
+            let pond_base = if color_mode == 2 {
+                [0u8, 65u8, 120u8]
+            } else {
+                c1
+            };
+
+            for (idx, cell) in out.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                let col_idx = idx / 6;
+                let row_idx = idx % 6;
+                let kx = physical_col_x(col_idx, row_idx);
+                let ky = row_idx as f32;
+
+                let mut r_acc = pond_base[0] as f32 * 0.025;
+                let mut g_acc = pond_base[1] as f32 * 0.025;
+                let mut b_acc = pond_base[2] as f32 * 0.025;
+
+                for d in drops.iter() {
+                    let progress = (d.age / max_age).clamp(0.0, 1.0);
+                    let dx = kx - d.x;
+                    let dy = (ky - d.y) * 1.45;
+                    let dist = (dx * dx + dy * dy).sqrt();
+
+                    // Phase 1: gentle flash on the impacted random key
+                    let splash_win = 0.34 / spd_mul.max(0.45);
+                    let splash = if d.age < splash_win && dist < 0.75 {
+                        (1.0 - dist / 0.75) * (1.0 - d.age / splash_win).powf(0.65)
+                    } else {
+                        0.0
+                    };
+
+                    // Phase 2 & 3: unhurried primary & secondary pond ripples
+                    let ring_r1 = progress * d.max_r;
+                    let ring1 = (-((dist - ring_r1) * 1.18).powi(2)).exp() * (1.0 - progress).powf(0.9);
+                    let ring2 = if progress > 0.16 {
+                        let ring_r2 = (progress - 0.16) * d.max_r * 0.88;
+                        (-((dist - ring_r2) * 1.28).powi(2)).exp() * 0.48 * (1.0 - progress)
+                    } else {
+                        0.0
+                    };
+
+                    let wave = splash.max(ring1).max(ring2);
+                    if wave < 0.008 {
+                        continue;
+                    }
+
+                    let col_wave = if color_mode == 2 {
+                        hsv_to_rgb(d.hue + dist * 0.025, 0.86, 1.0)
+                    } else if color_mode == 1 {
+                        lerp_rgb(c1, c2, (dist / d.max_r).clamp(0.0, 1.0))
+                    } else {
+                        c1
+                    };
+                    let drop_col = lerp_rgb(col_wave, [225, 248, 255], splash * 0.65);
+                    r_acc += drop_col[0] as f32 * wave;
+                    g_acc += drop_col[1] as f32 * wave;
+                    b_acc += drop_col[2] as f32 * wave;
+                }
+
+                *cell = [
+                    (r_acc.min(255.0) * bri) as u8,
+                    (g_acc.min(255.0) * bri) as u8,
+                    (b_acc.min(255.0) * bri) as u8,
                 ];
             }
             out

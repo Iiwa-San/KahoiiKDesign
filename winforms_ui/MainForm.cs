@@ -56,6 +56,7 @@ namespace AulaRgbApp
         private Label lblLaserMode;
         private ModernButton btnPlayPause;
         private ModernButton btnStopEffect;
+        private ModernButton btnSendPerKey;
         private bool isPlaying;
 
         // Tab 2: Multi-Layer Per-Key Layout (4 independent priority layers)
@@ -108,6 +109,7 @@ namespace AulaRgbApp
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
         private bool shownTrayTip;
+        private string lastConflictWarnedProc;
         private bool isAudioStreamActive;
         private int activeProfileIndex;
         private ModernDropdown cbProfile;
@@ -180,23 +182,29 @@ namespace AulaRgbApp
             {
                 Shown += (s, e) => MinimizeToTray(showTip: false);
             }
+            Shown += (s, e) => CheckAndWarnVendorConflict(showPopup: true);
             Shown += async (s, e) => await CheckForUpdatesAsync();
 
             hotPlugTimer = new Timer { Interval = 2500 };
             hotPlugTimer.Tick += (s, e) =>
             {
                 var mode = (ConnectionMode)RustBridge.aula_get_connection_mode();
+                bool hasConflict = CheckAndWarnVendorConflict(showPopup: true);
+
                 if (mode == ConnectionMode.Disconnected)
                 {
                     UpdateConnectionStatus();
-                    string prevErr = RustBridge.GetLastError();
-                    if (!string.IsNullOrEmpty(prevErr)) SetError(prevErr);
+                    if (!hasConflict)
+                    {
+                        string prevErr = RustBridge.GetLastError();
+                        if (!string.IsNullOrEmpty(prevErr)) SetError(prevErr);
+                    }
 
                     int res = RustBridge.aula_connect();
                     if (res > 0)
                     {
                         UpdateConnectionStatus();
-                        if (res == (int)ConnectionMode.Wired || res == (int)ConnectionMode.Wireless24G)
+                        if (!hasConflict && (res == (int)ConnectionMode.Wired || res == (int)ConnectionMode.Wireless24G))
                         {
                             if (activeRunMode == "static") ApplyStaticColorNow();
                             else if (activeRunMode == "effect") StartCurrentAnimation();
@@ -204,14 +212,22 @@ namespace AulaRgbApp
                         }
                     }
                 }
-                else if ((mode == ConnectionMode.Wired || mode == ConnectionMode.Wireless24G) && isPlaying)
+                else if (mode == ConnectionMode.Wired || mode == ConnectionMode.Wireless24G)
                 {
-                    string err = RustBridge.GetLastError();
-                    if (!string.IsNullOrEmpty(err) && err.Contains("app hãng"))
+                    if (hasConflict && isPlaying)
                     {
                         RustBridge.aula_stop_animation();
                         SetPlayingState(false);
-                        SetError(err);
+                    }
+                    else if (isPlaying)
+                    {
+                        string err = RustBridge.GetLastError();
+                        if (!string.IsNullOrEmpty(err) && err.Contains("app hãng"))
+                        {
+                            RustBridge.aula_stop_animation();
+                            SetPlayingState(false);
+                            SetError(err);
+                        }
                     }
                 }
             };
@@ -608,7 +624,7 @@ namespace AulaRgbApp
             chkColorSync.CheckedChanged += (s, e) =>
             {
                 lblNowPlaying.Visible = chkColorSync.Checked;
-                if (chkColorSync.Checked)
+                if (chkColorSync.Checked && !isLoadingSettings)
                 {
                     lastMediaTitle = string.Empty;
                     _ = PollMediaThumbnailAsync();
@@ -820,7 +836,8 @@ namespace AulaRgbApp
                 "22. Candy Carousel (Vòng quay xoáy màu)",
                 "23. Meteor Shower (Mưa sao băng)",
                 "24. Candlelight (Ánh nến ấm áp)",
-                "25. DNA Helix (Xoắn kép DNA)"
+                "25. DNA Helix (Xoắn kép DNA)",
+                "26. Water Droplet (Giọt nước nhỏ xuống hồ)"
             });
             cbRustAnim.SelectedIndex = 0;
 
@@ -1241,6 +1258,7 @@ namespace AulaRgbApp
         private void ApplyColorLive()
         {
             if (RustBridge.aula_get_connection_mode() == (int)ConnectionMode.Disconnected) return;
+            if (welcomeTimer != null && welcomeTimer.Enabled) return;
             if (isPlaying)
             {
                 if (isAudioStreamActive && IsSpectrumEqualizerSelected()) HotUpdateAudioParams();
@@ -1364,7 +1382,7 @@ namespace AulaRgbApp
                 RebuildAllKeyboards();
             };
 
-            var btnSendPerKey = MakeButton("▶  Áp dụng / Chạy", AccentGreen, 164, 32);
+            btnSendPerKey = MakeButton("▶  Áp dụng / Chạy", AccentGreen, 164, 32);
             btnSendPerKey.Location = new Point(668, 10);
             btnSendPerKey.Font = new Font("Segoe UI Semibold", 9.5f);
             btnSendPerKey.Click += (s, e) => SendPerKeyColors();
@@ -1714,6 +1732,7 @@ namespace AulaRgbApp
         private async Task PollMediaThumbnailAsync()
         {
             if (chkColorSync == null || !chkColorSync.Checked || isPollingMedia) return;
+            if (welcomeTimer != null && welcomeTimer.Enabled) return;
             isPollingMedia = true;
             try
             {
@@ -1722,6 +1741,8 @@ namespace AulaRgbApp
                     bool ok = RustBridge.PollNowPlaying(out string title, out byte[] bytes);
                     return (ok, title, bytes);
                 });
+
+                if (welcomeTimer != null && welcomeTimer.Enabled) return;
 
                 if (!result.ok)
                 {
@@ -2243,7 +2264,7 @@ namespace AulaRgbApp
                 if (cbGradDir != null) cbGradDir.SelectedIndex = GetInt("GradDirIndex", 0, 0, 3);
                 if (slAudioSens != null) slAudioSens.Value = GetInt("AudioSens", 70, 1, 100);
                 if (slAudioBri != null) slAudioBri.Value = GetInt("AudioBri", 100, 0, 100);
-                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, 24);
+                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, 25);
                 if (chkColorSync != null) chkColorSync.Checked = GetInt("ColorSync", 0, 0, 1) == 1;
 
                 SetColorMode(cm, applyLive: false);
@@ -2354,6 +2375,34 @@ namespace AulaRgbApp
             {
                 SetInfo($"Đã kết nối: {RustBridge.GetDeviceName()}");
             }
+
+            CheckAndWarnVendorConflict(showPopup: IsHandleCreated);
+        }
+
+        private bool CheckAndWarnVendorConflict(bool showPopup)
+        {
+            string proc = RustBridge.CheckVendorConflict();
+            if (string.IsNullOrEmpty(proc))
+            {
+                lastConflictWarnedProc = null;
+                return false;
+            }
+
+            string msg = $"Xung đột: App hãng ({proc}) đang chạy nền! Hãy tắt hẳn {proc} (kể cả dưới khay hệ thống) để tránh xung đột LED.";
+            SetError(msg);
+            if (showPopup && !string.Equals(lastConflictWarnedProc, proc, StringComparison.OrdinalIgnoreCase))
+            {
+                lastConflictWarnedProc = proc;
+                if (Visible && !IsDisposed)
+                {
+                    MessageBox.Show(this, msg, $"{AppBrandName} — Cảnh báo xung đột", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                else
+                {
+                    trayIcon?.ShowBalloonTip(4000, $"{AppBrandName} — Cảnh báo xung đột", msg, ToolTipIcon.Warning);
+                }
+            }
+            return true;
         }
 
         private void UpdateConnectionStatus()
@@ -2489,6 +2538,7 @@ namespace AulaRgbApp
                 SetError(msg);
                 if (code == -2)
                 {
+                    lastConflictWarnedProc = RustBridge.CheckVendorConflict() ?? lastConflictWarnedProc;
                     MessageBox.Show(this, msg, $"{AppBrandName} — Cảnh báo xung đột", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
@@ -2683,9 +2733,11 @@ namespace AulaRgbApp
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 e.Graphics.Clear(GetOpaqueParentColor(this));
 
-                Color fill = hovered
-                    ? Color.FromArgb(Math.Min(255, baseColor.R + 18), Math.Min(255, baseColor.G + 18), Math.Min(255, baseColor.B + 18))
-                    : baseColor;
+                Color fill = !Enabled
+                    ? Color.FromArgb(42, 46, 58)
+                    : hovered
+                        ? Color.FromArgb(Math.Min(255, baseColor.R + 18), Math.Min(255, baseColor.G + 18), Math.Min(255, baseColor.B + 18))
+                        : baseColor;
 
                 var rect = new Rectangle(0, 0, Width - 1, Height - 1);
                 using (var path = RoundedRect(rect, CornerRadius))
@@ -2694,7 +2746,7 @@ namespace AulaRgbApp
                     e.Graphics.FillPath(brush, path);
                 }
 
-                TextRenderer.DrawText(e.Graphics, Text, Font, rect, ForeColor,
+                TextRenderer.DrawText(e.Graphics, Text, Font, rect, Enabled ? ForeColor : TextMuted,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
         }
@@ -2860,6 +2912,7 @@ namespace AulaRgbApp
         private sealed class ModernDropdown : Control
         {
             private readonly List<string> items = new List<string>();
+            private readonly HashSet<int> disabledIndices = new HashSet<int>();
             private int selectedIndex = -1;
             private bool hovered;
             private ToolStripDropDown activeMenu;
@@ -2880,6 +2933,27 @@ namespace AulaRgbApp
                 items.AddRange(newItems);
                 if (items.Count > 0 && selectedIndex < 0) selectedIndex = 0;
                 Invalidate();
+            }
+
+            public void SetDisabledIndices(IEnumerable<int> indices)
+            {
+                disabledIndices.Clear();
+                if (indices != null)
+                {
+                    foreach (int i in indices) disabledIndices.Add(i);
+                }
+                Invalidate();
+            }
+
+            public bool IsItemDisabled(int idx) => disabledIndices.Contains(idx);
+
+            public int FirstEnabledIndex()
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (!disabledIndices.Contains(i)) return i;
+                }
+                return items.Count > 0 ? 0 : -1;
             }
 
             public object SelectedItem => (selectedIndex >= 0 && selectedIndex < items.Count) ? items[selectedIndex] : null;
@@ -2904,6 +2978,7 @@ namespace AulaRgbApp
             private sealed class DarkScrollList : Control
             {
                 private readonly List<string> rows;
+                private readonly HashSet<int> disabled;
                 private readonly int itemH;
                 private readonly int maxVis;
                 private int selIdx;
@@ -2914,9 +2989,10 @@ namespace AulaRgbApp
                 private int dragStartTop;
                 public Action<int> OnPick;
 
-                public DarkScrollList(List<string> rows, int selectedIndex, int itemH, int maxVis, int width, Font font)
+                public DarkScrollList(List<string> rows, HashSet<int> disabled, int selectedIndex, int itemH, int maxVis, int width, Font font)
                 {
                     this.rows = rows;
+                    this.disabled = disabled ?? new HashSet<int>();
                     selIdx = selectedIndex;
                     this.itemH = itemH;
                     this.maxVis = maxVis;
@@ -2950,7 +3026,7 @@ namespace AulaRgbApp
                         return;
                     }
                     int idx = topIdx + (e.Y - 4) / itemH;
-                    if (idx >= 0 && idx < rows.Count) OnPick?.Invoke(idx);
+                    if (idx >= 0 && idx < rows.Count && !disabled.Contains(idx)) OnPick?.Invoke(idx);
                 }
 
                 protected override void OnMouseMove(MouseEventArgs e)
@@ -2965,7 +3041,7 @@ namespace AulaRgbApp
                         return;
                     }
                     int idx = (e.X < Width - (MaxTop > 0 ? 14 : 0)) ? topIdx + (e.Y - 4) / itemH : -1;
-                    if (idx < 0 || idx >= rows.Count) idx = -1;
+                    if (idx < 0 || idx >= rows.Count || disabled.Contains(idx)) idx = -1;
                     if (idx != hoverIdx) { hoverIdx = idx; Invalidate(); }
                 }
 
@@ -2995,8 +3071,9 @@ namespace AulaRgbApp
                         int i = topIdx + v;
                         if (i >= rows.Count) break;
                         var rowRect = new Rectangle(5, 4 + v * itemH + 1, Width - 5 - rightPad, itemH - 2);
-                        bool isSel = i == selIdx;
-                        bool isHov = i == hoverIdx;
+                        bool isDis = disabled.Contains(i);
+                        bool isSel = i == selIdx && !isDis;
+                        bool isHov = i == hoverIdx && !isDis;
 
                         if (isHov || isSel)
                         {
@@ -3012,7 +3089,9 @@ namespace AulaRgbApp
                         }
 
                         var txtRect = new Rectangle(rowRect.X + 12, rowRect.Y, rowRect.Width - 16, rowRect.Height);
-                        TextRenderer.DrawText(e.Graphics, rows[i], Font, txtRect, isSel ? Color.White : TextPrimary,
+                        string label = isDis ? $"{rows[i]} [Cắm dây]" : rows[i];
+                        Color fg = isDis ? Color.FromArgb(95, 102, 120) : (isSel ? Color.White : TextPrimary);
+                        TextRenderer.DrawText(e.Graphics, label, Font, txtRect, fg,
                             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                     }
 
@@ -3044,7 +3123,7 @@ namespace AulaRgbApp
                     AutoSize = true
                 };
 
-                var list = new DarkScrollList(items, selectedIndex, 30, 10, dropW, Font);
+                var list = new DarkScrollList(items, disabledIndices, selectedIndex, 30, 10, dropW, Font);
                 list.OnPick = idx =>
                 {
                     SelectedIndex = idx;
