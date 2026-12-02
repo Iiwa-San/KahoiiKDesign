@@ -28,8 +28,11 @@ const DONGLE_REPORT_LEN: usize = 20;
 const DONGLE_CMD_LIVE_RGB: u8 = 0x88;
 
 // Safe pacing floors to avoid starving the 8051 key-scan loop
-const VIRTUAL_FRAME_INTERVAL_MS: u64 = 22; // ~45 FPS for Live Preview / Mock
+const VIRTUAL_FRAME_INTERVAL_MS: u64 = 22; // ~45 FPS for regular effects
+const AUDIO_FRAME_INTERVAL_MS: u64 = 12; // ~83 FPS tick / preview for Audio Sync
 const WIRED_MIN_HW_GAP_MS: u64 = 45; // ~22 FPS max on physical USB-C (vendor floor: 44.7 ms)
+const AUDIO_WIRED_MIN_HW_GAP_MS: u64 = 30; // ~33 FPS boost for Audio Sync on ByTech USB-C
+const AUDIO_SONIX_MIN_HW_GAP_MS: u64 = 24; // High-FPS Audio Sync pacing for Sonix USB-C
 const DONGLE_CHUNK_GAP_MS: u64 = 13;
 const DONGLE_MIN_HW_GAP_MS: u64 = 95; // ~10.5 FPS max on physical 2.4GHz
 
@@ -90,8 +93,8 @@ struct AnimState {
 static DEVICE_STATE: OnceLock<Mutex<DeviceState>> = OnceLock::new();
 static ANIM_STATE: OnceLock<Mutex<AnimState>> = OnceLock::new();
 static SNOW_GRID: OnceLock<Mutex<[[u8; 6]; 16]>> = OnceLock::new();
-static LAST_CONNECT_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
-static LAST_RGB_CMD_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
+static LAST_CONNECT_TIME: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_RGB_CMD_TIME: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static SMOOTH_AUDIO_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static VENDOR_CONFLICT_FLAG: AtomicBool = AtomicBool::new(false);
@@ -142,6 +145,10 @@ fn get_spectrum_bands() -> [f32; 16] {
     out
 }
 
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn state() -> &'static Mutex<DeviceState> {
     DEVICE_STATE.get_or_init(|| Mutex::new(DeviceState::new()))
 }
@@ -162,7 +169,7 @@ fn snow_grid() -> &'static Mutex<[[u8; 6]; 16]> {
 fn stop_animation_sync() {
     ACTIVE_INTERACTIVE_MODE.store(0, Ordering::Relaxed);
     let handle = {
-        let mut anim = anim_state().lock().unwrap();
+        let mut anim = lock_or_recover(anim_state());
         anim.stop_flag.store(true, Ordering::SeqCst);
         anim.thread.take()
     };
@@ -488,6 +495,21 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
+fn scale_rgb(c: [u8; 3], scale: f32) -> [u8; 3] {
+    let s = scale.clamp(0.0, 1.0);
+    [
+        (c[0] as f32 * s) as u8,
+        (c[1] as f32 * s) as u8,
+        (c[2] as f32 * s) as u8,
+    ]
+}
+
+fn radial_dist_from_center(kx: f32, ky: f32) -> f32 {
+    let dx = kx - 7.75;
+    let dy = (ky - 2.5) * 1.45;
+    (dx * dx + dy * dy).sqrt()
+}
+
 fn sample_color_mode(
     color_mode: u8,
     pos_t: f32,
@@ -498,22 +520,11 @@ fn sample_color_mode(
 ) -> [u8; 3] {
     match color_mode {
         // 1: Gradient (c1 -> c2)
-        1 => {
-            let g = lerp_rgb(c1, c2, pos_t);
-            [
-                (g[0] as f32 * bri) as u8,
-                (g[1] as f32 * bri) as u8,
-                (g[2] as f32 * bri) as u8,
-            ]
-        }
+        1 => scale_rgb(lerp_rgb(c1, c2, pos_t), bri),
         // 2: Colorful (rainbow)
         2 => hsv_to_rgb(pos_t + time_t * 0.12, 1.0, bri),
         // 0: Single color (c1)
-        _ => [
-            (c1[0] as f32 * bri) as u8,
-            (c1[1] as f32 * bri) as u8,
-            (c1[2] as f32 * bri) as u8,
-        ],
+        _ => scale_rgb(c1, bri),
     }
 }
 
@@ -523,6 +534,11 @@ fn pseudo_hash(n: u32) -> f32 {
     x = x.wrapping_mul(0x85eb_ca6b);
     x ^= x >> 13;
     (x & 0xFFFF) as f32 / 65535.0
+}
+
+fn next_rand(seed: &mut u32) -> f32 {
+    *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+    pseudo_hash(*seed)
 }
 
 fn physical_col_x(col: usize, row: usize) -> f32 {
@@ -605,11 +621,12 @@ fn render_animation_frame_ex(
             1 => 1.0 - pos_x, // Phải -> Trái
             2 => pos_y,       // Trên -> Dưới
             3 => 1.0 - pos_y, // Dưới -> Trên
-            _ => pos_x,       // Trái -> Phải
+            4 => (radial_dist_from_center(col, row) / 8.56).clamp(0.0, 1.0), // Từ giữa -> Tỏa ra
+            _ => pos_x, // Trái -> Phải
         };
 
         *cell = match anim_id {
-            // 1: Wave (4 directions)
+            // 1: Wave (5 directions including radial center-out)
             1 => {
                 if color_mode == 0 {
                     let wave = 0.2 + 0.8 * (0.5 + 0.5 * ((axis_pos * 6.5) - t * spd * 3.0).sin());
@@ -661,6 +678,7 @@ fn render_animation_frame_ex(
             5 => {
                 let dist = match direction {
                     2 | 3 => ((row - 2.5).abs()) / 2.5,
+                    4 => axis_pos,
                     _ => ((col - 7.5).abs()) / 7.5,
                 };
                 let phase = if direction == 1 || direction == 3 {
@@ -797,7 +815,7 @@ fn render_animation_frame_ex(
                 } else {
                     sample_color_mode(color_mode, tide, t * spd, 1.0, c1, c2)
                 };
-                [(base[0] as f32 * bri * level) as u8, (base[1] as f32 * bri * level) as u8, (base[2] as f32 * bri * level) as u8]
+                scale_rgb(base, bri * level)
             }
             // 20: Plasma Nebula (organic 2D interference)
             20 => {
@@ -816,7 +834,7 @@ fn render_animation_frame_ex(
                 if is_bolt {
                     let core = if (idx / 6) == bolt_col { 1.0 } else { 0.45 };
                     let col_bolt = if color_mode == 0 { c1 } else { [210, 235, 255] };
-                    [(col_bolt[0] as f32 * bri * core) as u8, (col_bolt[1] as f32 * bri * core) as u8, (col_bolt[2] as f32 * bri * core) as u8]
+                    scale_rgb(col_bolt, bri * core)
                 } else {
                     sample_color_mode(color_mode, pos_x, t * spd * 0.2, bri * 0.08, c1, c2)
                 }
@@ -849,7 +867,7 @@ fn render_animation_frame_ex(
                 let breath = 0.72 + 0.28 * (t * spd * 2.1 + pseudo_hash(idx as u32) * 6.28).sin();
                 let level = (breath * (0.65 + 0.35 * n)).clamp(0.0, 1.0);
                 let warm = if color_mode == 2 { [255, 145, 45] } else { c1 };
-                [(warm[0] as f32 * bri * level) as u8, (warm[1] as f32 * bri * level) as u8, (warm[2] as f32 * bri * level) as u8]
+                scale_rgb(warm, bri * level)
             }
             // 25: DNA Helix (two intertwining sine strands)
             _ => {
@@ -926,13 +944,7 @@ fn render_audio_gradient_frame(
             let fill = (bar_h - row_from_bottom).clamp(0.0, 1.0);
             let smooth_fill = fill * fill * (3.0 - 2.0 * fill);
             let tip_mix = if fill > 0.05 && fill < 0.95 { 0.40 * smooth_fill } else { 0.0 };
-            let base_col = lerp_rgb(grad_col, [255, 255, 255], tip_mix);
-            let scale = bri * smooth_fill;
-            *cell = [
-                (base_col[0] as f32 * scale) as u8,
-                (base_col[1] as f32 * scale) as u8,
-                (base_col[2] as f32 * scale) as u8,
-            ];
+            *cell = scale_rgb(lerp_rgb(grad_col, [255, 255, 255], tip_mix), bri * smooth_fill);
             continue;
         }
 
@@ -956,22 +968,12 @@ fn render_audio_gradient_frame(
             // 3: Gradient Beat Wave
             _ => {
                 let wave = 0.5 + 0.5 * ((col * 0.45) - t * 2.4).sin();
-                let shift_col = lerp_rgb(c1, c2, wave);
-                let pulse = bri * level;
-                *cell = [
-                    (shift_col[0] as f32 * pulse) as u8,
-                    (shift_col[1] as f32 * pulse) as u8,
-                    (shift_col[2] as f32 * pulse) as u8,
-                ];
+                *cell = scale_rgb(lerp_rgb(c1, c2, wave), bri * level);
                 continue;
             }
         };
 
-        *cell = [
-            (grad_col[0] as f32 * scale) as u8,
-            (grad_col[1] as f32 * scale) as u8,
-            (grad_col[2] as f32 * scale) as u8,
-        ];
+        *cell = scale_rgb(grad_col, scale);
     }
     frame
 }
@@ -1309,7 +1311,7 @@ pub extern "C" fn aula_init() -> i32 {
         });
     }
     start_raw_input_listener();
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     match HidApi::new() {
         Ok(api) => {
             st.api = Some(api);
@@ -1352,7 +1354,7 @@ fn stop_on_vendor_conflict(mode: ConnectionMode) -> bool {
         .and_then(|m| m.lock().ok().map(|s| s.clone()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Vendor App".to_string());
-    let mut guard = state().lock().unwrap();
+    let mut guard = lock_or_recover(state());
     guard.set_error(format!(
         "Đã tự dừng do phát hiện app hãng ({proc_name}) đang chạy!"
     ));
@@ -1362,7 +1364,7 @@ fn stop_on_vendor_conflict(mode: ConnectionMode) -> bool {
 #[no_mangle]
 pub extern "C" fn aula_shutdown() {
     stop_animation_sync();
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     restore_default_lighting_if_needed(&st);
     st.device = None;
     st.api = None;
@@ -1373,16 +1375,18 @@ pub extern "C" fn aula_shutdown() {
 #[no_mangle]
 pub extern "C" fn aula_connect() -> i32 {
     {
-        let lock = LAST_CONNECT_TIME.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
+        let lock = LAST_CONNECT_TIME.get_or_init(|| Mutex::new(None));
         if let Ok(mut last) = lock.lock() {
-            if last.elapsed() < Duration::from_millis(300) {
-                return state().lock().map(|s| s.mode as i32).unwrap_or(0);
+            if let Some(prev) = *last {
+                if prev.elapsed() < Duration::from_millis(300) {
+                    return state().lock().map(|s| s.mode as i32).unwrap_or(0);
+                }
             }
-            *last = Instant::now();
+            *last = Some(Instant::now());
         }
     }
     stop_animation_sync();
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     st.device = None;
     st.mode = ConnectionMode::Disconnected;
     st.device_name = "Chưa kết nối".to_string();
@@ -1441,7 +1445,7 @@ pub extern "C" fn aula_connect() -> i32 {
 #[no_mangle]
 pub extern "C" fn aula_connect_virtual() -> i32 {
     stop_animation_sync();
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     st.device = None;
     st.mode = ConnectionMode::VirtualMock;
     st.device_name = "Giả lập".to_string();
@@ -1451,7 +1455,7 @@ pub extern "C" fn aula_connect_virtual() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn aula_get_device_name(buf: *mut c_char, buf_len: i32) -> i32 {
-    let st = state().lock().unwrap();
+    let st = lock_or_recover(state());
     copy_str_to_buf(&st.device_name, buf, buf_len)
 }
 
@@ -1461,7 +1465,7 @@ pub extern "C" fn aula_get_frame_buffer(out_ptr: *mut u8, key_count: i32) -> i32
         return -1;
     }
     let count = (key_count as usize).min(MAX_KEYS);
-    let st = state().lock().unwrap();
+    let st = lock_or_recover(state());
     unsafe {
         for i in 0..count {
             let c = st.virtual_frame[i];
@@ -1556,17 +1560,19 @@ fn detect_vendor_app_process() -> Option<String> {
 
 fn ensure_rgb_ready() -> Result<ConnectionMode, i32> {
     {
-        let lock = LAST_RGB_CMD_TIME.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
+        let lock = LAST_RGB_CMD_TIME.get_or_init(|| Mutex::new(None));
         if let Ok(mut last) = lock.lock() {
-            let elapsed = last.elapsed();
-            if elapsed < Duration::from_millis(45) {
-                thread::sleep(Duration::from_millis(45) - elapsed);
+            if let Some(prev) = *last {
+                let elapsed = prev.elapsed();
+                if elapsed < Duration::from_millis(45) {
+                    thread::sleep(Duration::from_millis(45) - elapsed);
+                }
             }
-            *last = Instant::now();
+            *last = Some(Instant::now());
         }
     }
     stop_animation_sync();
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     let mode = st.mode;
     if mode == ConnectionMode::Disconnected
         || (mode != ConnectionMode::VirtualMock
@@ -1588,25 +1594,38 @@ fn ensure_rgb_ready() -> Result<ConnectionMode, i32> {
     Ok(mode)
 }
 
+fn write_hw_frame(
+    st: &DeviceState,
+    mode: ConnectionMode,
+    rgb: &[[u8; 3]; MAX_KEYS],
+) -> Result<(), String> {
+    if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
+        return Ok(());
+    }
+    match st.hw_protocol {
+        HwProtocol::ByTech520 => match st.device.as_ref() {
+            Some(dev) => wired_send_live_frame(dev, rgb),
+            None => Err("Chưa kết nối bàn phím.".to_string()),
+        },
+        HwProtocol::Compx20 => match st.device.as_ref() {
+            Some(dev) => dongle_send_per_key(dev, rgb),
+            None => Err("Chưa kết nối bàn phím.".to_string()),
+        },
+        HwProtocol::Sonix65 => match st.device.as_ref() {
+            Some(dev) => sonix_send_live_frame(dev, rgb),
+            None => Err("Chưa kết nối bàn phím.".to_string()),
+        },
+        HwProtocol::None => Err("Chưa kết nối bàn phím.".to_string()),
+    }
+}
+
 fn send_hw_frame_or_disconnect(
     guard: &mut DeviceState,
     mode: ConnectionMode,
     frame: &[[u8; 3]; MAX_KEYS],
     consecutive_errors: &mut u8,
 ) -> bool {
-    if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
-        return true;
-    }
-    let Some(dev) = guard.device.as_ref() else {
-        return false;
-    };
-    let res = match guard.hw_protocol {
-        HwProtocol::ByTech520 => wired_send_live_frame(dev, frame),
-        HwProtocol::Compx20 => dongle_send_per_key(dev, frame),
-        HwProtocol::Sonix65 => sonix_send_live_frame(dev, frame),
-        HwProtocol::None => Ok(()),
-    };
-    match res {
+    match write_hw_frame(guard, mode, frame) {
         Ok(()) => {
             *consecutive_errors = 0;
             true
@@ -1630,10 +1649,10 @@ fn spawn_frame_worker<F>(mode: ConnectionMode, render_fn: F)
 where
     F: FnMut(f32, f32) -> [[u8; 3]; MAX_KEYS] + Send + 'static,
 {
-    spawn_frame_worker_with_init(mode, move |_| render_fn);
+    spawn_frame_worker_with_init(mode, false, move |_| render_fn);
 }
 
-fn spawn_frame_worker_with_init<I, F>(mode: ConnectionMode, init_fn: I)
+fn spawn_frame_worker_with_init<I, F>(mode: ConnectionMode, audio_fast: bool, init_fn: I)
 where
     I: FnOnce(Arc<AtomicBool>) -> F + Send + 'static,
     F: FnMut(f32, f32) -> [[u8; 3]; MAX_KEYS],
@@ -1644,15 +1663,27 @@ where
     let handle = thread::spawn(move || {
         let mut render_fn = init_fn(thread_stop.clone());
         let start = Instant::now();
-        let interval = Duration::from_millis(VIRTUAL_FRAME_INTERVAL_MS);
+        let interval = Duration::from_millis(if audio_fast {
+            AUDIO_FRAME_INTERVAL_MS
+        } else {
+            VIRTUAL_FRAME_INTERVAL_MS
+        });
         let hw_proto = state().lock().map(|s| s.hw_protocol).unwrap_or(HwProtocol::None);
         let hw_min_gap = match hw_proto {
-            HwProtocol::ByTech520 => Duration::from_millis(WIRED_MIN_HW_GAP_MS),
-            HwProtocol::Sonix65 => Duration::from_millis(50),
+            HwProtocol::ByTech520 => Duration::from_millis(if audio_fast {
+                AUDIO_WIRED_MIN_HW_GAP_MS
+            } else {
+                WIRED_MIN_HW_GAP_MS
+            }),
+            HwProtocol::Sonix65 => Duration::from_millis(if audio_fast {
+                AUDIO_SONIX_MIN_HW_GAP_MS
+            } else {
+                50
+            }),
             HwProtocol::Compx20 => Duration::from_millis(DONGLE_MIN_HW_GAP_MS),
             HwProtocol::None => Duration::ZERO,
         };
-        let mut last_hw_write = Instant::now() - hw_min_gap;
+        let mut last_hw_write: Option<Instant> = None;
         let mut last_tick = Instant::now();
         let mut consecutive_hw_errors: u8 = 0;
 
@@ -1667,14 +1698,16 @@ where
             let frame = render_fn(t, dt);
 
             {
-                let mut guard = state().lock().unwrap();
+                let mut guard = lock_or_recover(state());
                 guard.virtual_frame = frame;
                 if mode == ConnectionMode::VirtualMock || mode == ConnectionMode::UnsupportedMock {
                 } else if guard.device.is_none() {
                     break;
-                } else if last_hw_write.elapsed() >= hw_min_gap {
+                } else if last_hw_write.map_or(true, |prev| prev.elapsed() >= hw_min_gap) {
+                    let write_start = Instant::now();
                     let ok = send_hw_frame_or_disconnect(&mut guard, mode, &frame, &mut consecutive_hw_errors);
-                    last_hw_write = Instant::now();
+                    // Measure start-to-start for Audio Sync so USB transfer time doesn't stack on top of the gap
+                    last_hw_write = Some(if audio_fast { write_start } else { Instant::now() });
                     if !ok {
                         break;
                     }
@@ -1690,7 +1723,7 @@ where
         set_spectrum_bands(&[0.0f32; 16]);
     });
 
-    let mut anim = anim_state().lock().unwrap();
+    let mut anim = lock_or_recover(anim_state());
     anim.stop_flag = stop_flag;
     anim.thread = Some(handle);
 }
@@ -1698,7 +1731,7 @@ where
 #[no_mangle]
 pub extern "C" fn aula_disconnect() {
     stop_animation_sync();
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     restore_default_lighting_if_needed(&st);
     st.device = None;
     st.hw_protocol = HwProtocol::None;
@@ -1708,13 +1741,13 @@ pub extern "C" fn aula_disconnect() {
 
 #[no_mangle]
 pub extern "C" fn aula_get_connection_mode() -> i32 {
-    let st = state().lock().unwrap();
+    let st = lock_or_recover(state());
     st.mode as i32
 }
 
 #[no_mangle]
 pub extern "C" fn aula_get_last_error(buf: *mut c_char, buf_len: i32) -> i32 {
-    let st = state().lock().unwrap();
+    let st = lock_or_recover(state());
     copy_str_to_buf(&st.last_error, buf, buf_len)
 }
 
@@ -1731,7 +1764,7 @@ pub extern "C" fn aula_check_vendor_conflict(buf: *mut c_char, buf_len: i32) -> 
 
 #[no_mangle]
 pub extern "C" fn aula_list_hid_devices(buf: *mut c_char, buf_len: i32) -> i32 {
-    let mut st = state().lock().unwrap();
+    let mut st = lock_or_recover(state());
     if st.api.is_none() {
         if let Ok(api) = HidApi::new() {
             st.api = Some(api);
@@ -1772,7 +1805,7 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
                 break;
             }
             {
-                let mut guard = state().lock().unwrap();
+                let mut guard = lock_or_recover(state());
                 guard.virtual_frame = rgb;
                 if !send_hw_frame_or_disconnect(&mut guard, mode, &rgb, &mut consecutive_hw_errors) {
                     break;
@@ -1788,7 +1821,7 @@ fn start_volatile_static_loop(mode: ConnectionMode, rgb: [[u8; 3]; MAX_KEYS]) {
         }
     });
 
-    let mut anim = anim_state().lock().unwrap();
+    let mut anim = lock_or_recover(anim_state());
     anim.stop_flag = stop_flag;
     anim.thread = Some(handle);
 }
@@ -1799,29 +1832,10 @@ fn send_static_frame(rgb: [[u8; 3]; MAX_KEYS]) -> i32 {
         Err(e) => return e,
     };
     {
-        let mut st = state().lock().unwrap();
+        let mut st = lock_or_recover(state());
         st.virtual_frame = rgb;
 
-        let res = match st.hw_protocol {
-            HwProtocol::ByTech520 => match st.device.as_ref() {
-                Some(dev) => wired_send_live_frame(dev, &rgb),
-                None => Err("Chưa kết nối bàn phím.".to_string()),
-            },
-            HwProtocol::Compx20 => match st.device.as_ref() {
-                Some(dev) => dongle_send_per_key(dev, &rgb),
-                None => Err("Chưa kết nối bàn phím.".to_string()),
-            },
-            HwProtocol::Sonix65 => match st.device.as_ref() {
-                Some(dev) => sonix_send_live_frame(dev, &rgb),
-                None => Err("Chưa kết nối bàn phím.".to_string()),
-            },
-            HwProtocol::None => match mode {
-                ConnectionMode::VirtualMock | ConnectionMode::UnsupportedMock => Ok(()),
-                _ => Err("Chưa kết nối bàn phím.".to_string()),
-            },
-        };
-
-        if let Err(e) = res {
+        if let Err(e) = write_hw_frame(&st, mode, &rgb) {
             st.set_error(e);
             return -1;
         }
@@ -1835,20 +1849,6 @@ fn send_static_frame(rgb: [[u8; 3]; MAX_KEYS]) -> i32 {
 #[no_mangle]
 pub extern "C" fn aula_set_solid_color(r: u8, g: u8, b: u8) -> i32 {
     aula_set_static_ex(0, 100, r, g, b, r, g, b)
-}
-
-#[no_mangle]
-pub extern "C" fn aula_set_per_key_colors(rgb_ptr: *const u8, key_count: i32) -> i32 {
-    if rgb_ptr.is_null() || key_count <= 0 {
-        return -1;
-    }
-    let count = (key_count as usize).min(MAX_KEYS);
-    let slice = unsafe { std::slice::from_raw_parts(rgb_ptr, count * 3) };
-    let mut rgb = [[0u8; 3]; MAX_KEYS];
-    for i in 0..count {
-        rgb[i] = [slice[i * 3], slice[i * 3 + 1], slice[i * 3 + 2]];
-    }
-    send_static_frame(rgb)
 }
 
 #[no_mangle]
@@ -1876,36 +1876,14 @@ pub extern "C" fn aula_set_static_ex(
 fn eval_per_key_effect(base_col: [u8; 3], fx: u8, t: f32, spd: f32, col: f32, idx: usize) -> [u8; 3] {
     match fx {
         // 1: Fade In/Out (Breathing)
-        1 => {
-            let s = 0.08 + 0.92 * (0.5 - 0.5 * (t * spd * 1.4).cos());
-            [
-                (base_col[0] as f32 * s) as u8,
-                (base_col[1] as f32 * s) as u8,
-                (base_col[2] as f32 * s) as u8,
-            ]
-        }
+        1 => scale_rgb(base_col, 0.08 + 0.92 * (0.5 - 0.5 * (t * spd * 1.4).cos())),
         // 2: Fade In (Sáng dần)
-        2 => {
-            let s = (t * spd * 0.45) % 1.0;
-            [
-                (base_col[0] as f32 * s) as u8,
-                (base_col[1] as f32 * s) as u8,
-                (base_col[2] as f32 * s) as u8,
-            ]
-        }
+        2 => scale_rgb(base_col, (t * spd * 0.45) % 1.0),
         // 3: Fade Out (Tắt dần)
-        3 => {
-            let s = 1.0 - ((t * spd * 0.45) % 1.0);
-            [
-                (base_col[0] as f32 * s) as u8,
-                (base_col[1] as f32 * s) as u8,
-                (base_col[2] as f32 * s) as u8,
-            ]
-        }
+        3 => scale_rgb(base_col, 1.0 - ((t * spd * 0.45) % 1.0)),
         // 4: Blink (Nhấp nháy)
         4 => {
-            let on = ((t * spd * 1.2) % 1.0) < 0.5;
-            if on { base_col } else { [0, 0, 0] }
+            if ((t * spd * 1.2) % 1.0) < 0.5 { base_col } else { [0, 0, 0] }
         }
         // 5: Rainbow (Đổi màu đa sắc)
         5 => {
@@ -1921,11 +1899,7 @@ fn eval_per_key_effect(base_col: [u8; 3], fx: u8, t: f32, spd: f32, col: f32, id
             let phase = pseudo_hash(idx as u32 + 19) * 6.283;
             let freq = 1.0 + pseudo_hash(idx as u32 + 83) * 2.2;
             let s = 0.1 + 0.9 * (0.5 + 0.5 * (t * spd * freq + phase).sin()).powf(3.0);
-            [
-                (base_col[0] as f32 * s) as u8,
-                (base_col[1] as f32 * s) as u8,
-                (base_col[2] as f32 * s) as u8,
-            ]
+            scale_rgb(base_col, s)
         }
         // 7: Strobe (Chớp nhanh)
         7 => {
@@ -1939,26 +1913,80 @@ fn eval_per_key_effect(base_col: [u8; 3], fx: u8, t: f32, spd: f32, col: f32, id
             let p1 = (-((cyc - 0.18) * 14.0).powi(2)).exp();
             let p2 = 0.75 * (-((cyc - 0.36) * 14.0).powi(2)).exp();
             let s = (0.08 + 0.92 * (p1 + p2)).clamp(0.0, 1.0);
-            [
-                (base_col[0] as f32 * s) as u8,
-                (base_col[1] as f32 * s) as u8,
-                (base_col[2] as f32 * s) as u8,
-            ]
+            scale_rgb(base_col, s)
         }
         // 9: Glitch (Nhiễu điện tử)
         9 => {
             let tick = (t * spd * 6.0) as u32;
             let r = pseudo_hash((idx as u32).wrapping_mul(31).wrapping_add(tick));
             let s = if r < 0.15 { 0.1 } else if r < 0.3 { 0.5 } else { 1.0 };
-            [
-                (base_col[0] as f32 * s) as u8,
-                (base_col[1] as f32 * s) as u8,
-                (base_col[2] as f32 * s) as u8,
-            ]
+            scale_rgb(base_col, s)
         }
         // 0: Static
         _ => base_col,
     }
+}
+
+fn eval_layer_pixel(
+    layer_buf: &[[u8; 3]; MAX_KEYS],
+    fx: u8,
+    motion: u8,
+    speed: u8,
+    keys: usize,
+    idx: usize,
+    t: f32,
+) -> Option<[u8; 3]> {
+    let col = (idx / 6) as i32;
+    let row = (idx % 6) as i32;
+    let spd = (speed as f32) * 1.4;
+    let step = (t * spd) as i32;
+
+    let src_idx = match motion {
+        1 => ((col - step).rem_euclid(16) as usize * 6 + row as usize).min(keys - 1),
+        2 => ((col + step).rem_euclid(16) as usize * 6 + row as usize).min(keys - 1),
+        3 => (col as usize * 6 + (row - step).rem_euclid(6) as usize).min(keys - 1),
+        4 => (col as usize * 6 + (row + step).rem_euclid(6) as usize).min(keys - 1),
+        6 => {
+            // Ping-Pong bounce (0..15..0)
+            let p = step.rem_euclid(30);
+            let bounce = if p < 15 { p } else { 30 - p };
+            let sc = (col - bounce).rem_euclid(16) as usize;
+            (sc * 6 + row as usize).min(keys - 1)
+        }
+        _ => idx.min(keys - 1),
+    };
+
+    let base_col = layer_buf[src_idx];
+    if base_col == [0, 0, 0] {
+        return None;
+    }
+
+    let mut c = eval_per_key_effect(base_col, fx, t, spd, col as f32, idx);
+    if motion == 5 {
+        let head = (t * spd * 1.2) % 16.0;
+        let mut dist = head - (col as f32);
+        if dist < 0.0 {
+            dist += 16.0;
+        }
+        let trail = if dist < 0.9 {
+            1.0
+        } else if dist < 6.5 {
+            (1.0 - (dist / 6.5)).powf(1.6)
+        } else {
+            0.06
+        };
+        c = scale_rgb(c, trail);
+    } else if motion == 7 {
+        let col_seed = pseudo_hash(col as u32 + 41);
+        let head = (t * spd * (1.2 + col_seed) + col_seed * 8.0) % 7.0;
+        let mut dist = head - (row as f32);
+        if dist < 0.0 {
+            dist += 7.0;
+        }
+        let trail = if dist < 3.0 { (1.0 - dist / 3.0).powf(1.5) } else { 0.08 };
+        c = scale_rgb(c, trail);
+    }
+    Some(c)
 }
 
 #[no_mangle]
@@ -1969,6 +1997,9 @@ pub extern "C" fn aula_start_multi_layers(
     fx_ptr: *const u8,
     motion_ptr: *const u8,
     speed_ptr: *const u8,
+    order_ptr: *const u8,
+    schedule_mode: u8,
+    interval_ms: u32,
 ) -> i32 {
     if rgb_ptr.is_null() || layer_count <= 0 || key_count <= 0 {
         return -1;
@@ -1992,6 +2023,11 @@ pub extern "C" fn aula_start_multi_layers(
     } else {
         unsafe { std::slice::from_raw_parts(speed_ptr, layers) }
     };
+    let order_slice = if order_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(order_ptr, layers) }
+    };
 
     let mut layer_buf = vec![[[0u8; 3]; MAX_KEYS]; layers];
     let mut layer_fx = vec![0u8; layers];
@@ -2014,6 +2050,25 @@ pub extern "C" fn aula_start_multi_layers(
         }
     }
 
+    let mut layer_order = Vec::with_capacity(layers);
+    for &raw in order_slice {
+        let li = raw as usize;
+        if li < layers && !layer_order.contains(&li) {
+            layer_order.push(li);
+        }
+    }
+    for l in 0..layers {
+        if !layer_order.contains(&l) {
+            layer_order.push(l);
+        }
+    }
+    let active_order: Vec<usize> = layer_order
+        .iter()
+        .copied()
+        .filter(|&l| layer_buf[l].iter().take(keys).any(|&c| c != [0, 0, 0]))
+        .collect();
+    let step_sec = (interval_ms.clamp(200, 60000) as f32) / 1000.0;
+
     let mode = match ensure_rgb_ready() {
         Ok(m) => m,
         Err(e) => return e,
@@ -2022,74 +2077,68 @@ pub extern "C" fn aula_start_multi_layers(
     spawn_frame_worker(mode, move |t, _dt| {
         let mut frame = [[0u8; 3]; MAX_KEYS];
 
-        for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
-            let col = (idx / 6) as i32;
-            let row = (idx % 6) as i32;
-
-            // Priority: Layer 0 (Lớp 1) -> Layer 1 -> Layer 2 -> Layer 3
-            for l in 0..layers {
-                let spd = (layer_speed[l] as f32) * 1.4;
-                let step = (t * spd) as i32;
-                let motion = layer_motion[l];
-
-                let src_idx = match motion {
-                    1 => ((col - step).rem_euclid(16) as usize * 6 + row as usize).min(keys - 1),
-                    2 => ((col + step).rem_euclid(16) as usize * 6 + row as usize).min(keys - 1),
-                    3 => (col as usize * 6 + (row - step).rem_euclid(6) as usize).min(keys - 1),
-                    4 => (col as usize * 6 + (row + step).rem_euclid(6) as usize).min(keys - 1),
-                    6 => {
-                        // Ping-Pong bounce (0..15..0)
-                        let p = step.rem_euclid(30);
-                        let bounce = if p < 15 { p } else { 30 - p };
-                        let sc = (col - bounce).rem_euclid(16) as usize;
-                        (sc * 6 + row as usize).min(keys - 1)
+        match schedule_mode {
+            // 1: Sequential turn-by-turn across painted layers
+            1 => {
+                if let Some(&l) = active_order
+                    .get(((t / step_sec).floor() as usize).checked_rem(active_order.len().max(1)).unwrap_or(0))
+                {
+                    let local_t = t % step_sec;
+                    for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                        if let Some(c) = eval_layer_pixel(
+                            &layer_buf[l],
+                            layer_fx[l],
+                            layer_motion[l],
+                            layer_speed[l],
+                            keys,
+                            idx,
+                            local_t,
+                        ) {
+                            *cell = c;
+                        }
                     }
-                    _ => idx.min(keys - 1),
-                };
-
-                let base_col = layer_buf[l][src_idx];
-                if base_col == [0, 0, 0] {
-                    continue; // Transparent on this layer -> fall through to lower layer
                 }
-
-                let mut c = eval_per_key_effect(base_col, layer_fx[l], t, spd, col as f32, idx);
-
-                if motion == 5 {
-                    let head = (t * spd * 1.2) % 16.0;
-                    let mut dist = head - (col as f32);
-                    if dist < 0.0 {
-                        dist += 16.0;
+            }
+            // 2: Staggered entrance; newly entered layers appear on top
+            2 => {
+                let entered = ((t / step_sec).floor() as usize + 1).min(active_order.len());
+                for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                    for pos in (0..entered).rev() {
+                        let l = active_order[pos];
+                        let local_t = (t - (pos as f32) * step_sec).max(0.0);
+                        if let Some(c) = eval_layer_pixel(
+                            &layer_buf[l],
+                            layer_fx[l],
+                            layer_motion[l],
+                            layer_speed[l],
+                            keys,
+                            idx,
+                            local_t,
+                        ) {
+                            *cell = c;
+                            break;
+                        }
                     }
-                    let trail = if dist < 0.9 {
-                        1.0
-                    } else if dist < 6.5 {
-                        (1.0 - (dist / 6.5)).powf(1.6)
-                    } else {
-                        0.06
-                    };
-                    c = [
-                        (c[0] as f32 * trail) as u8,
-                        (c[1] as f32 * trail) as u8,
-                        (c[2] as f32 * trail) as u8,
-                    ];
-                } else if motion == 7 {
-                    // Raindrop fall mask over the layer's painted keys
-                    let col_seed = pseudo_hash(col as u32 + 41);
-                    let head = (t * spd * (1.2 + col_seed) + col_seed * 8.0) % 7.0;
-                    let mut dist = head - (row as f32);
-                    if dist < 0.0 {
-                        dist += 7.0;
-                    }
-                    let trail = if dist < 3.0 { (1.0 - dist / 3.0).powf(1.5) } else { 0.08 };
-                    c = [
-                        (c[0] as f32 * trail) as u8,
-                        (c[1] as f32 * trail) as u8,
-                        (c[2] as f32 * trail) as u8,
-                    ];
                 }
-
-                *cell = c;
-                break; // Top-most claimed layer wins; lower layers cannot steal this LED
+            }
+            // 0: Simultaneous overlay respecting layer_order priority
+            _ => {
+                for (idx, cell) in frame.iter_mut().take(ACTIVE_KEY_COUNT).enumerate() {
+                    for &l in &layer_order {
+                        if let Some(c) = eval_layer_pixel(
+                            &layer_buf[l],
+                            layer_fx[l],
+                            layer_motion[l],
+                            layer_speed[l],
+                            keys,
+                            idx,
+                            t,
+                        ) {
+                            *cell = c;
+                            break;
+                        }
+                    }
+                }
             }
         }
         frame
@@ -2480,6 +2529,19 @@ fn snow_clear_on_key(led_idx: usize) {
     }
 }
 
+fn poll_fallback_keys(prev_vk_down: &mut [bool]) {
+    if RAW_INPUT_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
+        let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+        if down && !prev_vk_down[i] {
+            handle_physical_key_down(led_idx);
+        }
+        prev_vk_down[i] = down;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn aula_snow_clear_key(led_idx: i32) -> i32 {
     if led_idx < 0 || led_idx >= 96 {
@@ -2556,20 +2618,12 @@ pub extern "C" fn aula_start_effect_ex(
 
     spawn_frame_worker(mode, move |t, dt| {
         if anim_id == 13 {
-            if !RAW_INPUT_ACTIVE.load(Ordering::Relaxed) {
-                for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
-                    let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
-                    if down && !prev_vk_down[i] {
-                        snow_clear_on_key(led_idx);
-                    }
-                    prev_vk_down[i] = down;
-                }
-            }
+            poll_fallback_keys(&mut prev_vk_down);
             let bri = (brightness.clamp(0, 100) as f32) / 100.0;
             let spd_mul = 0.35 + (speed.clamp(1, 10) as f32) * 0.22;
             spawn_accum += dt * (1.8 * spd_mul);
 
-            let mut grid = snow_grid().lock().unwrap();
+            let mut grid = lock_or_recover(snow_grid());
 
             if spawn_accum >= 1.0 && flakes.len() < 12 {
                 spawn_accum -= 1.0;
@@ -2625,29 +2679,17 @@ pub extern "C" fn aula_start_effect_ex(
                 } else {
                     c1
                 };
-                *cell = [
-                    (snow_base[0] as f32 * bri * level) as u8,
-                    (snow_base[1] as f32 * bri * level) as u8,
-                    (snow_base[2] as f32 * bri * level) as u8,
-                ];
+                *cell = scale_rgb(snow_base, bri * level);
             }
             out
         } else if (14..=16).contains(&anim_id) {
-            if !RAW_INPUT_ACTIVE.load(Ordering::Relaxed) {
-                for (i, &(vk, led_idx)) in VK_TO_LED.iter().enumerate() {
-                    let down = (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
-                    if down && !prev_vk_down[i] {
-                        push_reactive_pulse(led_idx);
-                    }
-                    prev_vk_down[i] = down;
-                }
-            }
+            poll_fallback_keys(&mut prev_vk_down);
 
             let bri = (brightness.clamp(0, 100) as f32) / 100.0;
             let spd_mul = 0.55 + (speed.clamp(1, 10) as f32) * 0.22;
             let max_age = 1.8 / spd_mul.max(0.5);
 
-            let mut pulses = reactive_pulses().lock().unwrap();
+            let mut pulses = lock_or_recover(reactive_pulses());
             for p in pulses.iter_mut() {
                 p.2 += dt;
             }
@@ -2709,11 +2751,7 @@ pub extern "C" fn aula_start_effect_ex(
                 } else {
                     c1
                 };
-                *cell = [
-                    (base[0] as f32 * bri * level) as u8,
-                    (base[1] as f32 * bri * level) as u8,
-                    (base[2] as f32 * bri * level) as u8,
-                ];
+                *cell = scale_rgb(base, bri * level);
             }
             out
         } else if anim_id == 26 {
@@ -2723,8 +2761,7 @@ pub extern "C" fn aula_start_effect_ex(
             next_drop_in -= dt;
 
             if next_drop_in <= 0.0 && drops.len() < 4 {
-                rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let mut vk_i = (pseudo_hash(rng_seed) * VK_TO_LED.len() as f32) as usize % VK_TO_LED.len();
+                let mut vk_i = (next_rand(&mut rng_seed) * VK_TO_LED.len() as f32) as usize % VK_TO_LED.len();
                 if vk_i == last_drop_vk_idx {
                     vk_i = (vk_i + 7) % VK_TO_LED.len();
                 }
@@ -2733,10 +2770,8 @@ pub extern "C" fn aula_start_effect_ex(
                 let col_idx = (led_idx / 6).min(15);
                 let row_idx = led_idx % 6;
 
-                rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let max_r = 5.5 + pseudo_hash(rng_seed) * 4.5;
-                rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let hue = 0.48 + pseudo_hash(rng_seed) * 0.36;
+                let max_r = 5.5 + next_rand(&mut rng_seed) * 4.5;
+                let hue = 0.48 + next_rand(&mut rng_seed) * 0.36;
 
                 drops.push(WaterDrop {
                     x: physical_col_x(col_idx, row_idx),
@@ -2749,18 +2784,12 @@ pub extern "C" fn aula_start_effect_ex(
                 // Occasional natural 1-or-2 droplet cadence separated by calm pauses
                 if burst_left > 0 {
                     burst_left -= 1;
-                    rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    next_drop_in = (1.35 + pseudo_hash(rng_seed) * 2.15) / spd_mul.max(0.35);
+                    next_drop_in = (1.35 + next_rand(&mut rng_seed) * 2.15) / spd_mul.max(0.35);
+                } else if next_rand(&mut rng_seed) > 0.62 {
+                    burst_left = 1;
+                    next_drop_in = (0.30 + next_rand(&mut rng_seed) * 0.40) / spd_mul.max(0.35);
                 } else {
-                    rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    if pseudo_hash(rng_seed) > 0.62 {
-                        burst_left = 1;
-                        rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        next_drop_in = (0.30 + pseudo_hash(rng_seed) * 0.40) / spd_mul.max(0.35);
-                    } else {
-                        rng_seed = rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        next_drop_in = (1.35 + pseudo_hash(rng_seed) * 2.15) / spd_mul.max(0.35);
-                    }
+                    next_drop_in = (1.35 + next_rand(&mut rng_seed) * 2.15) / spd_mul.max(0.35);
                 }
             }
 
@@ -2878,11 +2907,7 @@ pub extern "C" fn aula_play_welcome_smiley() -> i32 {
                     1.0
                 }
                 .clamp(0.0, 1.0);
-                frame[c * 6 + r] = [
-                    (col[0] as f32 * intensity) as u8,
-                    (col[1] as f32 * intensity) as u8,
-                    (col[2] as f32 * intensity) as u8,
-                ];
+                frame[c * 6 + r] = scale_rgb(col, intensity);
             }
         }
 
@@ -2901,10 +2926,7 @@ pub extern "C" fn aula_play_welcome_smiley() -> i32 {
                 let col_idx = idx / 6;
                 let row_idx = idx % 6;
                 let kx = physical_col_x(col_idx, row_idx);
-                let ky = row_idx as f32;
-                let dx = kx - 7.75;
-                let dy = (ky - 2.5) * 1.45;
-                let dist = (dx * dx + dy * dy).sqrt();
+                let dist = radial_dist_from_center(kx, row_idx as f32);
 
                 let pink_ring = (-((dist - pink_radius) * 0.95).powi(2)).exp() * tail_fade;
                 let blue_ring = if wt >= 0.22 {
@@ -3107,7 +3129,7 @@ pub extern "C" fn aula_start_audio_gradient(
         style, grad_dir, color_mode, sensitivity, brightness, r1, g1, b1, r2, g2, b2,
     );
 
-    spawn_frame_worker_with_init(mode, move |thread_stop| {
+    spawn_frame_worker_with_init(mode, true, move |thread_stop| {
         let _audio_stream = spawn_wasapi_loopback(thread_stop, sensitivity);
         let mut smooth_lvl = 0.0f32;
         let mut smooth_bands = [0.0f32; 16];
@@ -3115,9 +3137,9 @@ pub extern "C" fn aula_start_audio_gradient(
             let _keep_alive = &_audio_stream;
             let target_lvl = get_audio_level();
             let alpha_lvl = if target_lvl > smooth_lvl {
-                1.0 - (-dt * 26.0).exp()
+                1.0 - (-dt * 36.0).exp()
             } else {
-                1.0 - (-dt * 8.5).exp()
+                1.0 - (-dt * 12.0).exp()
             };
             smooth_lvl += (target_lvl - smooth_lvl) * alpha_lvl;
             set_smooth_audio_level(smooth_lvl);
@@ -3128,9 +3150,9 @@ pub extern "C" fn aula_start_audio_gradient(
                 let right = if b < 15 { raw_bands[b + 1] } else { raw_bands[b] };
                 let blended = raw_bands[b] * 0.64 + (left + right) * 0.18;
                 let a = if blended > smooth_bands[b] {
-                    1.0 - (-dt * 26.0).exp()
+                    1.0 - (-dt * 36.0).exp()
                 } else {
-                    1.0 - (-dt * 9.0).exp()
+                    1.0 - (-dt * 12.5).exp()
                 };
                 smooth_bands[b] += (blended - smooth_bands[b]) * a;
             }

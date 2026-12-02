@@ -39,9 +39,23 @@ namespace AulaRgbApp
                     Directory.CreateDirectory(cacheDir);
                     string cachedDll = Path.Combine(cacheDir, "aula_rgb.dll");
 
-                    bool needWrite = !File.Exists(cachedDll) || new FileInfo(cachedDll).Length != stream.Length;
+                    bool needWrite = !File.Exists(cachedDll);
+                    if (!needWrite)
+                    {
+                        using (var sha = System.Security.Cryptography.SHA256.Create())
+                        {
+                            byte[] embeddedHash = sha.ComputeHash(stream);
+                            stream.Position = 0;
+                            using (var existing = File.OpenRead(cachedDll))
+                            {
+                                byte[] diskHash = sha.ComputeHash(existing);
+                                needWrite = !AreBytesEqual(embeddedHash, diskHash);
+                            }
+                        }
+                    }
                     if (needWrite)
                     {
+                        stream.Position = 0;
                         using (var fs = new FileStream(cachedDll, FileMode.Create, FileAccess.Write, FileShare.Read))
                         {
                             stream.CopyTo(fs);
@@ -51,6 +65,14 @@ namespace AulaRgbApp
                 }
             }
             catch { }
+        }
+
+        private static bool AreBytesEqual(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (a[i] != b[i]) return false;
+            return true;
         }
 
         [STAThread]

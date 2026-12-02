@@ -75,12 +75,10 @@ namespace AulaRgbApp
             byte r2, byte g2, byte b2);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int aula_set_per_key_colors(byte[] rgbData, int keyCount);
-
-        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_start_multi_layers(
             byte[] rgbData, int layerCount, int keyCount,
-            byte[] fxData, byte[] motionData, byte[] speedData);
+            byte[] fxData, byte[] motionData, byte[] speedData,
+            byte[] orderData, byte scheduleMode, uint intervalMs);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int aula_stop_animation();
@@ -136,12 +134,14 @@ namespace AulaRgbApp
             return false;
         }
 
-        public static string GetLastError()
+        private static string ReadUtf8Buffer(Func<byte[], int, int> nativeCall, int capacity, string fallback)
         {
-            var buf = new byte[1024];
-            int len = aula_get_last_error(buf, buf.Length);
-            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
+            var buf = new byte[capacity];
+            int len = nativeCall(buf, buf.Length);
+            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : fallback;
         }
+
+        public static string GetLastError() => ReadUtf8Buffer(aula_get_last_error, 1024, string.Empty);
 
         public static string CheckVendorConflict()
         {
@@ -153,18 +153,8 @@ namespace AulaRgbApp
             return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : "Vendor App";
         }
 
-        public static string GetDeviceName()
-        {
-            var buf = new byte[512];
-            int len = aula_get_device_name(buf, buf.Length);
-            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : "Chưa kết nối";
-        }
+        public static string GetDeviceName() => ReadUtf8Buffer(aula_get_device_name, 512, "Chưa kết nối");
 
-        public static string ListHidDevices()
-        {
-            var buf = new byte[16384];
-            int len = aula_list_hid_devices(buf, buf.Length);
-            return len > 0 ? Encoding.UTF8.GetString(buf, 0, len) : string.Empty;
-        }
+        public static string ListHidDevices() => ReadUtf8Buffer(aula_list_hid_devices, 16384, string.Empty);
     }
 }

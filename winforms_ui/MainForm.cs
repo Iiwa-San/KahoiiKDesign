@@ -22,6 +22,26 @@ namespace AulaRgbApp
         private static readonly Color TextPrimary = Color.FromArgb(242, 244, 248);
         private static readonly Color TextMuted = Color.FromArgb(152, 158, 176);
 
+        private static readonly Font FontRegular = new Font("Segoe UI", 9.5f);
+        private static readonly Font FontSmall = new Font("Segoe UI", 8.5f);
+        private static readonly Font FontQuickSwatch = new Font("Segoe UI", 7.5f);
+        private static readonly Font FontTinyBold = new Font("Segoe UI", 6.5f, FontStyle.Bold);
+        private static readonly Font FontKeyCap = new Font("Segoe UI Semibold", 8f);
+        private static readonly Font FontSemibold9 = new Font("Segoe UI Semibold", 9f);
+        private static readonly Font FontSemibold95 = new Font("Segoe UI Semibold", 9.5f);
+        private static readonly Font FontSemibold10 = new Font("Segoe UI Semibold", 10f);
+        private static readonly Font FontMono = new Font("Consolas", 10f, FontStyle.Bold);
+        private static readonly Font FontMonoLarge = new Font("Consolas", 13f, FontStyle.Bold);
+
+        private const int AnimIdxEqualizer = 11;
+        private const int AnimIdxSnowfall = 12;
+        private const int AnimIdxReactiveStart = 13;
+        private const int AnimIdxReactiveEnd = 15;
+        private const int AnimIdxLaser = 15;
+        private const int MaxAnimIdx = 25;
+        private const int MaxWaveDirIdx = 4;
+        private static readonly byte[] AudioStyleMap = { 4, 1, 2, 3 };
+
         private Label lblStatus;
         private Label lblError;
         private ModernButton btnConnect;
@@ -65,6 +85,9 @@ namespace AulaRgbApp
         private readonly byte[] layerEffects = new byte[LayerCount];
         private readonly byte[] layerMotions = new byte[LayerCount];
         private readonly byte[] layerSpeeds = { 5, 5, 5, 5 };
+        private readonly byte[] layerOrder = { 0, 1, 2, 3 };
+        private byte layerScheduleMode = 0; // 0 = Simultaneous, 1 = Sequential, 2 = Staggered cascade
+        private int layerIntervalHalfSec = 4; // 1..30 => 0.5s .. 15.0s
         private int activeLayer = 0;
         private readonly List<KeyCapControl> keyButtons = new List<KeyCapControl>();
         private Color activeBrushColor = Color.FromArgb(0, 180, 255);
@@ -75,8 +98,12 @@ namespace AulaRgbApp
         private ModernDropdown cbKeyLayout;
         private ModernDropdown cbLayerEffect;
         private ModernDropdown cbLayerMotion;
+        private ModernDropdown cbLayerSchedule;
+        private readonly ModernDropdown[] cbLayerOrderSlots = new ModernDropdown[LayerCount];
         private ModernSlider slPerKeySpeed;
+        private ModernSlider slLayerInterval;
         private Label lblPerKeySpdVal;
+        private Label lblLayerIntervalVal;
         private bool syncingLayerUi;
         private int activeLayoutIndex = 0; // 0=75%, 1=65%, 2=60%, 3=TKL 80%
 
@@ -109,6 +136,7 @@ namespace AulaRgbApp
         private NotifyIcon trayIcon;
         private ContextMenuStrip trayMenu;
         private bool shownTrayTip;
+        private bool isShowingConflictPopup;
         private string lastConflictWarnedProc;
         private bool isAudioStreamActive;
         private int activeProfileIndex;
@@ -161,7 +189,7 @@ namespace AulaRgbApp
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = BgDark;
             ForeColor = TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
+            Font = FontRegular;
 
             for (int l = 0; l < LayerCount; l++)
                 for (int i = 0; i < 96; i++)
@@ -193,6 +221,7 @@ namespace AulaRgbApp
 
                 if (mode == ConnectionMode.Disconnected)
                 {
+                    if (isPlaying) SetPlayingState(false);
                     UpdateConnectionStatus();
                     if (!hasConflict)
                     {
@@ -205,11 +234,7 @@ namespace AulaRgbApp
                     {
                         UpdateConnectionStatus();
                         if (!hasConflict && (res == (int)ConnectionMode.Wired || res == (int)ConnectionMode.Wireless24G))
-                        {
-                            if (activeRunMode == "static") ApplyStaticColorNow();
-                            else if (activeRunMode == "effect") StartCurrentAnimation();
-                            else if (activeRunMode == "perkey") SendPerKeyColors();
-                        }
+                            ApplyActiveRunMode();
                     }
                 }
                 else if (mode == ConnectionMode.Wired || mode == ConnectionMode.Wireless24G)
@@ -395,7 +420,7 @@ namespace AulaRgbApp
             lblStatus = new Label
             {
                 Text = "● Chưa kết nối",
-                Font = new Font("Segoe UI Semibold", 9.5f),
+                Font = FontSemibold95,
                 ForeColor = Color.FromArgb(245, 160, 70),
                 AutoSize = true,
                 Location = new Point(236, 22)
@@ -472,7 +497,7 @@ namespace AulaRgbApp
                     Size = new Size(idx == 1 ? 185 : 158, 34),
                     Margin = new Padding(0, 0, 6, 0),
                     CornerRadius = 8,
-                    Font = new Font("Segoe UI Semibold", 9.0f),
+                    Font = FontSemibold9,
                     BaseColor = idx == 0 ? Accent : BgCard,
                     ForeColor = TextPrimary
                 };
@@ -513,7 +538,7 @@ namespace AulaRgbApp
                 Text = "Khởi động cùng Win",
                 AutoSize = true,
                 ForeColor = TextMuted,
-                Font = new Font("Segoe UI", 8.6f),
+                Font = FontSmall,
                 Margin = new Padding(0, 6, 0, 0),
                 Checked = IsAutoStartEnabled()
             };
@@ -566,7 +591,7 @@ namespace AulaRgbApp
             Controls.Add(topBar);
             Controls.Add(bottomBar);
 
-            previewTimer = new Timer { Interval = 22 }; // ~45 FPS Live Preview
+            previewTimer = new Timer { Interval = 16 }; // ~60 FPS Live Preview & Audio Meter
             previewTimer.Tick += (s, e) =>
             {
                 if (Visible && WindowState != FormWindowState.Minimized)
@@ -592,7 +617,7 @@ namespace AulaRgbApp
             }
         }
 
-        private bool IsSpectrumEqualizerSelected() => cbRustAnim != null && cbRustAnim.SelectedIndex == 11;
+        private bool IsSpectrumEqualizerSelected() => cbRustAnim != null && cbRustAnim.SelectedIndex == AnimIdxEqualizer;
 
         private void BuildTabSolidAndAnim(Panel page)
         {
@@ -617,7 +642,7 @@ namespace AulaRgbApp
                 Size = new Size(228, 22),
                 Checked = false,
                 ForeColor = Color.FromArgb(130, 220, 255),
-                Font = new Font("Segoe UI Semibold", 9f),
+                Font = FontSemibold9,
                 Text = "Color Sync (YouTube)",
                 Cursor = Cursors.Hand
             };
@@ -667,7 +692,7 @@ namespace AulaRgbApp
             {
                 Location = new Point(76, 80),
                 AutoSize = true,
-                Font = new Font("Consolas", 13f, FontStyle.Bold),
+                Font = FontMonoLarge,
                 Text = "#00B4FF"
             };
 
@@ -689,7 +714,7 @@ namespace AulaRgbApp
                 Location = new Point(20, 126),
                 Size = new Size(421, 18),
                 ForeColor = Color.FromArgb(130, 220, 255),
-                Font = new Font("Segoe UI", 8.5f),
+                Font = FontSmall,
                 UseMnemonic = false,
                 Visible = false,
                 Text = "Đang chờ phát video/nhạc trên trình duyệt..."
@@ -711,25 +736,7 @@ namespace AulaRgbApp
                 if (updatingSliders) return;
                 if (activeColorMode == 2) SetColorMode(0, applyLive: false);
                 var c = Color.FromArgb(slRed.Value, slGreen.Value, slBlue.Value);
-                if (activeColorMode == 1 && activeStopEdit == 2)
-                {
-                    solidColor2 = c;
-                    pnlColorStop2.BackColor = c;
-                }
-                else
-                {
-                    solidColor1 = c;
-                    pnlColorPreview.BackColor = c;
-                }
-                pnlColorGradBar.Color1 = solidColor1;
-                pnlColorGradBar.Color2 = solidColor2;
-                pnlColorGradBar.Invalidate();
-                lblHex.Text = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
-                lblRedVal.Text = c.R.ToString();
-                lblGreenVal.Text = c.G.ToString();
-                lblBlueVal.Text = c.B.ToString();
-                activeBrushColor = c;
-                if (pnlBrushPreview != null) pnlBrushPreview.BackColor = c;
+                UpdateColorUiFromColor(c);
 
                 if ((DateTime.UtcNow - lastLiveApply).TotalMilliseconds >= 35)
                 {
@@ -758,7 +765,7 @@ namespace AulaRgbApp
                     CornerRadius = 6,
                     Text = swColor == Color.Black ? "Off" : "",
                     ForeColor = Color.Gray,
-                    Font = new Font("Segoe UI", 7.5f)
+                    Font = FontQuickSwatch
                 };
                 sw.Click += (s, e) =>
                 {
@@ -786,7 +793,7 @@ namespace AulaRgbApp
 
             var btnApplySolid = MakeButton("Đặt Màu Tĩnh (Dừng Hiệu Ứng)", Accent, 421, 40);
             btnApplySolid.Location = new Point(20, 418);
-            btnApplySolid.Font = new Font("Segoe UI Semibold", 10f);
+            btnApplySolid.Font = FontSemibold10;
             btnApplySolid.Click += (s, e) =>
             {
                 SetPlayingState(false);
@@ -812,7 +819,7 @@ namespace AulaRgbApp
             };
             cbRustAnim.SetItems(new[]
             {
-                "1. Wave (Sóng chạy 4 hướng)",
+                "1. Wave (Sóng chạy 5 hướng)",
                 "2. Breathing (Nhịp thở)",
                 "3. Spectrum Cycle (Đổi màu toàn phím)",
                 "4. Diagonal Neon Wave (Sóng chéo)",
@@ -867,7 +874,8 @@ namespace AulaRgbApp
                 "Trái → Phải",
                 "Phải → Trái",
                 "Trên → Dưới",
-                "Dưới → Trên"
+                "Dưới → Trên",
+                "Từ giữa → Tỏa ra"
             });
             cbWaveDir.SelectedIndex = 0;
             cbWaveDir.SelectedIndexChanged += (s, e) =>
@@ -1042,7 +1050,7 @@ namespace AulaRgbApp
 
             btnPlayPause = MakeButton("▶  Áp dụng / Chạy ngay", AccentGreen, 286, 46);
             btnPlayPause.Location = new Point(22, 412);
-            btnPlayPause.Font = new Font("Segoe UI Semibold", 10.2f);
+            btnPlayPause.Font = FontSemibold10;
             btnPlayPause.Click += (s, e) =>
             {
                 if (!CanTriggerAction(220)) return;
@@ -1060,22 +1068,24 @@ namespace AulaRgbApp
 
             btnStopEffect = MakeButton("■  Ngắt", Color.FromArgb(185, 62, 68), 126, 46);
             btnStopEffect.Location = new Point(320, 412);
-            btnStopEffect.Font = new Font("Segoe UI Semibold", 10.2f);
-            btnStopEffect.Click += (s, e) =>
-            {
-                RustBridge.aula_stop_animation();
-                SetPlayingState(false);
-                if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
-                    RustBridge.aula_set_solid_color(0, 0, 0);
-                activeRunMode = "none";
-                SaveSettings();
-                SetInfo("Đã ngắt hiệu ứng và tắt LED.");
-            };
+            btnStopEffect.Font = FontSemibold10;
+            btnStopEffect.Click += (s, e) => StopAllLighting("Đã ngắt hiệu ứng và tắt LED.");
 
             rightCard.Controls.AddRange(new Control[] { cbRustAnim, pnlRightNormalAnim, pnlRightAudioEq, btnPlayPause, btnStopEffect });
 
             page.Controls.Add(leftCard);
             page.Controls.Add(rightCard);
+        }
+
+        private void StopAllLighting(string infoMessage)
+        {
+            RustBridge.aula_stop_animation();
+            SetPlayingState(false);
+            if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
+                RustBridge.aula_set_solid_color(0, 0, 0);
+            activeRunMode = "none";
+            SaveSettings();
+            SetInfo(infoMessage);
         }
 
         private void HotUpdateAudioParams()
@@ -1085,10 +1095,9 @@ namespace AulaRgbApp
                 StartCurrentAnimation();
                 return;
             }
-            byte[] styleMap = { 4, 1, 2, 3 };
             int sIdx = Math.Max(0, Math.Min(3, cbAudioStyle.SelectedIndex));
             RustBridge.aula_update_audio_params(
-                styleMap[sIdx],
+                AudioStyleMap[sIdx],
                 (byte)Math.Max(0, cbGradDir.SelectedIndex),
                 activeColorMode,
                 (byte)slAudioSens.Value,
@@ -1104,9 +1113,8 @@ namespace AulaRgbApp
             welcomeTimer?.Stop();
             if (IsSpectrumEqualizerSelected())
             {
-                byte[] styleMap = { 4, 1, 2, 3 };
                 int sIdx = Math.Max(0, Math.Min(3, cbAudioStyle.SelectedIndex));
-                byte style = styleMap[sIdx];
+                byte style = AudioStyleMap[sIdx];
                 byte gradDir = (byte)Math.Max(0, cbGradDir.SelectedIndex);
                 int res = RustBridge.aula_start_audio_gradient(
                     style,
@@ -1136,7 +1144,7 @@ namespace AulaRgbApp
 
             isAudioStreamActive = false;
             byte animId = (byte)(cbRustAnim.SelectedIndex + 1);
-            byte waveDir = animId == 16
+            byte waveDir = animId == (AnimIdxLaser + 1)
                 ? (byte)Math.Max(0, cbLaserMode.SelectedIndex)
                 : (byte)Math.Max(0, cbWaveDir.SelectedIndex);
             int animRes = RustBridge.aula_start_effect_ex(
@@ -1232,7 +1240,7 @@ namespace AulaRgbApp
                 lblWaveDir.Visible = showWaveDir;
                 cbWaveDir.Visible = showWaveDir;
 
-                bool showLaserMode = (idx == 15);
+                bool showLaserMode = (idx == AnimIdxLaser);
                 if (lblLaserMode != null) lblLaserMode.Visible = showLaserMode;
                 if (cbLaserMode != null) cbLaserMode.Visible = showLaserMode;
             }
@@ -1311,7 +1319,7 @@ namespace AulaRgbApp
 
         private void BuildTabPerKey(Panel page)
         {
-            var topTools = MakeCard(new Point(22, 16), new Size(954, 88));
+            var topTools = MakeCard(new Point(22, 16), new Size(954, 124));
 
             cbActiveLayer = new ModernDropdown
             {
@@ -1384,20 +1392,13 @@ namespace AulaRgbApp
 
             btnSendPerKey = MakeButton("▶  Áp dụng / Chạy", AccentGreen, 164, 32);
             btnSendPerKey.Location = new Point(668, 10);
-            btnSendPerKey.Font = new Font("Segoe UI Semibold", 9.5f);
+            btnSendPerKey.Font = FontSemibold95;
             btnSendPerKey.Click += (s, e) => SendPerKeyColors();
 
             var btnStopPerKey = MakeButton("■  Ngắt", Color.FromArgb(185, 62, 68), 96, 32);
             btnStopPerKey.Location = new Point(840, 10);
-            btnStopPerKey.Font = new Font("Segoe UI Semibold", 9.5f);
-            btnStopPerKey.Click += (s, e) =>
-            {
-                RustBridge.aula_stop_animation();
-                SetPlayingState(false);
-                if (RustBridge.aula_get_connection_mode() != (int)ConnectionMode.Disconnected)
-                    RustBridge.aula_set_solid_color(0, 0, 0);
-                SetInfo("Đã ngắt hiệu ứng Per-Key.");
-            };
+            btnStopPerKey.Font = FontSemibold95;
+            btnStopPerKey.Click += (s, e) => StopAllLighting("Đã ngắt hiệu ứng Per-Key.");
 
             // Row 2: Per-Layer Effect + Per-Layer Motion + Speed
             topTools.Controls.Add(MakeMutedLabel("Hiệu ứng:", new Point(14, 54)));
@@ -1456,7 +1457,7 @@ namespace AulaRgbApp
                 Size = new Size(28, 20),
                 TextAlign = ContentAlignment.MiddleRight,
                 ForeColor = Accent,
-                Font = new Font("Consolas", 10f, FontStyle.Bold)
+                Font = FontMono
             };
             slPerKeySpeed = new ModernSlider
             {
@@ -1475,18 +1476,119 @@ namespace AulaRgbApp
 
             topTools.Controls.Add(MakeMutedLabel("Chuột phải: xóa phím", new Point(810, 54)));
 
+            // Row 3: Layer schedule mode, execution order (first -> last), and time interval
+            topTools.Controls.Add(MakeMutedLabel("Kiểu chạy:", new Point(14, 90)));
+            cbLayerSchedule = new ModernDropdown
+            {
+                Location = new Point(84, 85),
+                Size = new Size(176, 28)
+            };
+            cbLayerSchedule.SetItems(new[]
+            {
+                "Chồng lớp cùng lúc",
+                "Tuần tự từng lớp",
+                "Vào nối tiếp (Giữ lớp)"
+            });
+            cbLayerSchedule.SelectedIndex = 0;
+            cbLayerSchedule.SelectedIndexChanged += (s, e) =>
+            {
+                if (syncingLayerUi) return;
+                layerScheduleMode = (byte)Math.Max(0, Math.Min(2, cbLayerSchedule.SelectedIndex));
+                UpdateLayerScheduleLabelColor();
+                SaveSettings();
+                if (activeRunMode == "perkey") SendPerKeyColors();
+            };
+            topTools.Controls.Add(cbLayerSchedule);
+
+            topTools.Controls.Add(MakeMutedLabel("Trước → sau:", new Point(270, 90)));
+            for (int slot = 0; slot < LayerCount; slot++)
+            {
+                int slotIdx = slot;
+                var cbSlot = new ModernDropdown
+                {
+                    Location = new Point(366 + slot * 57, 85),
+                    Size = new Size(53, 28)
+                };
+                cbSlot.SetItems(new[] { "L1", "L2", "L3", "L4" });
+                cbSlot.SelectedIndex = slot;
+                cbSlot.SelectedIndexChanged += (s, e) => OnLayerOrderSlotChanged(slotIdx);
+                cbLayerOrderSlots[slot] = cbSlot;
+                topTools.Controls.Add(cbSlot);
+            }
+
+            topTools.Controls.Add(MakeMutedLabel("Giãn cách:", new Point(602, 90)));
+            lblLayerIntervalVal = new Label
+            {
+                Text = FormatIntervalSeconds(layerIntervalHalfSec),
+                Location = new Point(868, 90),
+                Size = new Size(64, 20),
+                TextAlign = ContentAlignment.MiddleRight,
+                ForeColor = TextMuted,
+                Font = FontMono
+            };
+            slLayerInterval = new ModernSlider
+            {
+                Location = new Point(674, 87),
+                Size = new Size(190, 24),
+                Minimum = 1,
+                Maximum = 30,
+                Value = layerIntervalHalfSec,
+                AccentColor = Accent
+            };
+            slLayerInterval.ValueChanged += (s, e) =>
+            {
+                layerIntervalHalfSec = slLayerInterval.Value;
+                lblLayerIntervalVal.Text = FormatIntervalSeconds(layerIntervalHalfSec);
+                if (!syncingLayerUi)
+                {
+                    SaveSettings();
+                    if (activeRunMode == "perkey" && layerScheduleMode != 0) SendPerKeyColors();
+                }
+            };
+            topTools.Controls.Add(slLayerInterval);
+            topTools.Controls.Add(lblLayerIntervalVal);
+
             topTools.Controls.AddRange(new Control[]
             {
                 cbActiveLayer, pnlBrushPreview, btnFillAll, btnClearAll, cbKeyLayout,
                 btnSendPerKey, btnStopPerKey, cbLayerEffect, cbLayerMotion, slPerKeySpeed, lblPerKeySpdVal
             });
 
-            kbBoardHost = MakeCard(new Point(22, 114), new Size(954, 381));
-            BuildKeyboardForLayout(kbBoardHost, 24, 24, keyButtons, true, activeLayoutIndex);
+            kbBoardHost = MakeCard(new Point(22, 148), new Size(954, 348));
+            BuildKeyboardForLayout(kbBoardHost, 24, 17, keyButtons, true, activeLayoutIndex);
             RefreshLayerKeyVisuals();
 
             page.Controls.Add(topTools);
             page.Controls.Add(kbBoardHost);
+        }
+
+        private static string FormatIntervalSeconds(int halfSec) => $"{(halfSec * 0.5):0.0}s";
+
+        private void UpdateLayerScheduleLabelColor()
+        {
+            if (lblLayerIntervalVal != null)
+                lblLayerIntervalVal.ForeColor = layerScheduleMode == 0 ? TextMuted : Accent;
+        }
+
+        private void OnLayerOrderSlotChanged(int changedSlot)
+        {
+            if (syncingLayerUi) return;
+            byte chosen = (byte)Math.Max(0, Math.Min(LayerCount - 1, cbLayerOrderSlots[changedSlot].SelectedIndex));
+            byte prev = layerOrder[changedSlot];
+            if (chosen == prev) return;
+
+            int otherSlot = Array.IndexOf(layerOrder, chosen);
+            layerOrder[changedSlot] = chosen;
+            if (otherSlot >= 0 && otherSlot != changedSlot)
+            {
+                layerOrder[otherSlot] = prev;
+                syncingLayerUi = true;
+                cbLayerOrderSlots[otherSlot].SelectedIndex = prev;
+                syncingLayerUi = false;
+            }
+            RefreshLayerKeyVisuals();
+            SaveSettings();
+            if (activeRunMode == "perkey") SendPerKeyColors();
         }
 
         private void SyncLayerControlsFromState()
@@ -1496,6 +1598,15 @@ namespace AulaRgbApp
             cbLayerMotion.SelectedIndex = layerMotions[activeLayer];
             slPerKeySpeed.Value = layerSpeeds[activeLayer];
             lblPerKeySpdVal.Text = layerSpeeds[activeLayer].ToString();
+            if (cbLayerSchedule != null) cbLayerSchedule.SelectedIndex = Math.Min(2, (int)layerScheduleMode);
+            for (int slot = 0; slot < LayerCount; slot++)
+            {
+                if (cbLayerOrderSlots[slot] != null)
+                    cbLayerOrderSlots[slot].SelectedIndex = layerOrder[slot];
+            }
+            if (slLayerInterval != null) slLayerInterval.Value = Math.Max(1, Math.Min(30, layerIntervalHalfSec));
+            if (lblLayerIntervalVal != null) lblLayerIntervalVal.Text = FormatIntervalSeconds(layerIntervalHalfSec);
+            UpdateLayerScheduleLabelColor();
             syncingLayerUi = false;
         }
 
@@ -1515,9 +1626,9 @@ namespace AulaRgbApp
                 }
                 else
                 {
-                    // Show highest-priority other layer owning this key (dimmed) so user avoids conflicts
+                    // Show highest-priority other layer owning this key (dimmed) according to layerOrder
                     int owner = -1;
-                    for (int l = 0; l < LayerCount; l++)
+                    foreach (int l in layerOrder)
                     {
                         if (IsKeyLit(layerColors[l, idx])) { owner = l; break; }
                     }
@@ -1538,18 +1649,28 @@ namespace AulaRgbApp
             }
         }
 
+        private static void DisposeChildren(Control container)
+        {
+            while (container.Controls.Count > 0)
+            {
+                var child = container.Controls[0];
+                container.Controls.RemoveAt(0);
+                child.Dispose();
+            }
+        }
+
         private void RebuildAllKeyboards()
         {
             if (kbBoardHost != null)
             {
-                kbBoardHost.Controls.Clear();
+                DisposeChildren(kbBoardHost);
                 keyButtons.Clear();
-                BuildKeyboardForLayout(kbBoardHost, 24, 24, keyButtons, true, activeLayoutIndex);
+                BuildKeyboardForLayout(kbBoardHost, 24, 17, keyButtons, true, activeLayoutIndex);
                 RefreshLayerKeyVisuals();
             }
             if (previewBoardHost != null)
             {
-                previewBoardHost.Controls.Clear();
+                DisposeChildren(previewBoardHost);
                 previewKeys.Clear();
                 BuildKeyboardForLayout(previewBoardHost, 24, 64, previewKeys, false, activeLayoutIndex);
             }
@@ -1590,59 +1711,39 @@ namespace AulaRgbApp
             int h = src.Height;
             if (w < 16 || h < 16) return new Bitmap(src);
 
-            bool IsUniformRow(int y)
+            bool IsUniformLine(int count, Func<int, Color> pixelAt, double threshold)
             {
                 long sr = 0, sg = 0, sb = 0;
                 int samples = 0;
-                int step = Math.Max(1, w / 32);
-                for (int x = 0; x < w; x += step)
+                int step = Math.Max(1, count / 32);
+                for (int i = 0; i < count; i += step)
                 {
-                    var p = src.GetPixel(x, y);
-                    sr += p.R; sg += p.G; sb += p.B;
-                    samples++;
-                }
-                double mr = (double)sr / samples, mg = (double)sg / samples, mb = (double)sb / samples;
-                double diff = 0;
-                for (int x = 0; x < w; x += step)
-                {
-                    var p = src.GetPixel(x, y);
-                    diff += Math.Abs(p.R - mr) + Math.Abs(p.G - mg) + Math.Abs(p.B - mb);
-                }
-                return (diff / samples) < 16.0;
-            }
-
-            bool IsUniformCol(int x, int yStart, int yEnd)
-            {
-                long sr = 0, sg = 0, sb = 0;
-                int samples = 0;
-                int step = Math.Max(1, (yEnd - yStart) / 32);
-                for (int y = yStart; y <= yEnd; y += step)
-                {
-                    var p = src.GetPixel(x, y);
+                    var p = pixelAt(i);
                     sr += p.R; sg += p.G; sb += p.B;
                     samples++;
                 }
                 if (samples == 0) return false;
                 double mr = (double)sr / samples, mg = (double)sg / samples, mb = (double)sb / samples;
                 double diff = 0;
-                for (int y = yStart; y <= yEnd; y += step)
+                for (int i = 0; i < count; i += step)
                 {
-                    var p = src.GetPixel(x, y);
+                    var p = pixelAt(i);
                     diff += Math.Abs(p.R - mr) + Math.Abs(p.G - mg) + Math.Abs(p.B - mb);
                 }
-                return (diff / samples) < 18.0;
+                return (diff / samples) < threshold;
             }
 
             int top = 0;
-            while (top < h / 3 && IsUniformRow(top)) top++;
+            while (top < h / 3 && IsUniformLine(w, x => src.GetPixel(x, top), 16.0)) top++;
             int bottom = h - 1;
-            while (bottom > (h * 2) / 3 && IsUniformRow(bottom)) bottom--;
+            while (bottom > (h * 2) / 3 && IsUniformLine(w, x => src.GetPixel(x, bottom), 16.0)) bottom--;
             if (bottom - top < h / 3) { top = 0; bottom = h - 1; }
 
+            int lineH = bottom - top + 1;
             int left = 0;
-            while (left < w / 3 && IsUniformCol(left, top, bottom)) left++;
+            while (left < w / 3 && IsUniformLine(lineH, i => src.GetPixel(left, top + i), 18.0)) left++;
             int right = w - 1;
-            while (right > (w * 2) / 3 && IsUniformCol(right, top, bottom)) right--;
+            while (right > (w * 2) / 3 && IsUniformLine(lineH, i => src.GetPixel(right, top + i), 18.0)) right--;
             if (right - left < w / 3) { left = 0; right = w - 1; }
 
             int cropW = right - left + 1;
@@ -1810,7 +1911,7 @@ namespace AulaRgbApp
         private void BuildKeyboardForLayout(Panel container, int startX, int startY, List<KeyCapControl> targetList, bool interactive, int layoutIdx)
         {
             float uStep = layoutIdx == 3 ? 47.5f : 53f;
-            int keyH = 49;
+            int keyH = interactive ? 47 : 49;
             const int gap = 4;
             float totalUnits = layoutIdx == 3 ? 18.25f : (layoutIdx == 0 ? 16.5f : (layoutIdx == 1 ? 16.0f : 15.0f));
             int rowCount = (layoutIdx == 1 || layoutIdx == 2) ? 5 : 6;
@@ -1978,9 +2079,10 @@ namespace AulaRgbApp
                     cap.MouseDown += (s, e) =>
                     {
                         if (cbRustAnim == null) return;
-                        if (cbRustAnim.SelectedIndex == 12)
+                        int animIdx = cbRustAnim.SelectedIndex;
+                        if (animIdx == AnimIdxSnowfall)
                             RustBridge.aula_snow_clear_key(cap.LedIndex);
-                        else if (cbRustAnim.SelectedIndex >= 13)
+                        else if (animIdx >= AnimIdxReactiveStart && animIdx <= AnimIdxReactiveEnd)
                             RustBridge.aula_trigger_reactive_key(cap.LedIndex);
                     };
                 }
@@ -2011,13 +2113,23 @@ namespace AulaRgbApp
                     }
                 }
             }
-            int res = RustBridge.aula_start_multi_layers(payload, LayerCount, keysPerLayer, layerEffects, layerMotions, layerSpeeds);
+            uint intervalMs = (uint)(Math.Max(1, layerIntervalHalfSec) * 500);
+            int res = RustBridge.aula_start_multi_layers(
+                payload, LayerCount, keysPerLayer,
+                layerEffects, layerMotions, layerSpeeds,
+                layerOrder, layerScheduleMode, intervalMs);
             if (res == 0)
             {
                 activeRunMode = "perkey";
                 SaveSettings();
             }
-            CheckResult(res, "Đã áp dụng 4 lớp hiệu ứng Per-Key (Lớp 1 ưu tiên cao nhất)!");
+            string orderText = $"L{layerOrder[0] + 1}→L{layerOrder[1] + 1}→L{layerOrder[2] + 1}→L{layerOrder[3] + 1}";
+            string msg = layerScheduleMode == 1
+                ? $"Đang chạy tuần tự từng lớp ({orderText}), mỗi lớp {FormatIntervalSeconds(layerIntervalHalfSec)}!"
+                : layerScheduleMode == 2
+                    ? $"Đang chạy vào nối tiếp ({orderText}), cách nhau {FormatIntervalSeconds(layerIntervalHalfSec)}!"
+                    : $"Đã áp dụng 4 lớp Per-Key (Ưu tiên: {orderText})!";
+            CheckResult(res, msg);
         }
 
         private static string ColorToHex(Color c) => $"{c.R:X2}{c.G:X2}{c.B:X2}";
@@ -2164,7 +2276,10 @@ namespace AulaRgbApp
                     $"BrushColor={ColorToHex(activeBrushColor)}",
                     $"LayerEffects={string.Join(",", layerEffects)}",
                     $"LayerMotions={string.Join(",", layerMotions)}",
-                    $"LayerSpeeds={string.Join(",", layerSpeeds)}"
+                    $"LayerSpeeds={string.Join(",", layerSpeeds)}",
+                    $"LayerOrder={string.Join(",", layerOrder)}",
+                    $"LayerScheduleMode={layerScheduleMode}",
+                    $"LayerIntervalHalfSec={layerIntervalHalfSec}"
                 };
 
                 for (int l = 0; l < LayerCount; l++)
@@ -2253,7 +2368,7 @@ namespace AulaRgbApp
 
                 if (slBrightness != null) slBrightness.Value = GetInt("Brightness", 85, 0, 100);
                 if (slSpeed != null) slSpeed.Value = GetInt("Speed", 5, 1, 10);
-                if (cbWaveDir != null) cbWaveDir.SelectedIndex = GetInt("WaveDirIndex", 0, 0, 3);
+                if (cbWaveDir != null) cbWaveDir.SelectedIndex = GetInt("WaveDirIndex", 0, 0, MaxWaveDirIdx);
                 if (cbLaserMode != null) cbLaserMode.SelectedIndex = GetInt("LaserModeIndex", 2, 0, 2);
                 if (cbAudioStyle != null) cbAudioStyle.SelectedIndex = GetInt("AudioStyleIndex", 0, 0, 3);
                 if (cbAudioFocus != null)
@@ -2264,7 +2379,7 @@ namespace AulaRgbApp
                 if (cbGradDir != null) cbGradDir.SelectedIndex = GetInt("GradDirIndex", 0, 0, 3);
                 if (slAudioSens != null) slAudioSens.Value = GetInt("AudioSens", 70, 1, 100);
                 if (slAudioBri != null) slAudioBri.Value = GetInt("AudioBri", 100, 0, 100);
-                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, 25);
+                if (cbRustAnim != null) cbRustAnim.SelectedIndex = GetInt("AnimIndex", 0, 0, MaxAnimIdx);
                 if (chkColorSync != null) chkColorSync.Checked = GetInt("ColorSync", 0, 0, 1) == 1;
 
                 SetColorMode(cm, applyLive: false);
@@ -2281,13 +2396,13 @@ namespace AulaRgbApp
                 {
                     var parts = le.Split(',');
                     for (int l = 0; l < Math.Min(LayerCount, parts.Length); l++)
-                        if (byte.TryParse(parts[l], out byte val)) layerEffects[l] = val;
+                        if (byte.TryParse(parts[l], out byte val)) layerEffects[l] = Math.Min((byte)9, val);
                 }
                 if (map.TryGetValue("LayerMotions", out string lm))
                 {
                     var parts = lm.Split(',');
                     for (int l = 0; l < Math.Min(LayerCount, parts.Length); l++)
-                        if (byte.TryParse(parts[l], out byte val)) layerMotions[l] = val;
+                        if (byte.TryParse(parts[l], out byte val)) layerMotions[l] = Math.Min((byte)7, val);
                 }
                 if (map.TryGetValue("LayerSpeeds", out string ls))
                 {
@@ -2295,6 +2410,21 @@ namespace AulaRgbApp
                     for (int l = 0; l < Math.Min(LayerCount, parts.Length); l++)
                         if (byte.TryParse(parts[l], out byte val)) layerSpeeds[l] = Math.Max((byte)1, Math.Min((byte)10, val));
                 }
+                if (map.TryGetValue("LayerOrder", out string lo))
+                {
+                    var parts = lo.Split(',');
+                    var parsed = new List<byte>();
+                    for (int s = 0; s < parts.Length && parsed.Count < LayerCount; s++)
+                    {
+                        if (byte.TryParse(parts[s], out byte val) && val < LayerCount && !parsed.Contains(val))
+                            parsed.Add(val);
+                    }
+                    for (byte l = 0; l < LayerCount; l++)
+                        if (!parsed.Contains(l)) parsed.Add(l);
+                    for (int s = 0; s < LayerCount; s++) layerOrder[s] = parsed[s];
+                }
+                layerScheduleMode = (byte)GetInt("LayerScheduleMode", 0, 0, 2);
+                layerIntervalHalfSec = GetInt("LayerIntervalHalfSec", 4, 1, 30);
                 for (int l = 0; l < LayerCount; l++)
                 {
                     if (map.TryGetValue($"LayerColors{l}", out string lc))
@@ -2325,14 +2455,8 @@ namespace AulaRgbApp
             if (applyNow) ApplyActiveRunMode();
         }
 
-        private void SetRgbSliders(Color c, bool applyLive = true)
+        private void UpdateColorUiFromColor(Color c)
         {
-            updatingSliders = true;
-            slRed.Value = c.R;
-            slGreen.Value = c.G;
-            slBlue.Value = c.B;
-            updatingSliders = false;
-
             if (activeColorMode == 1 && activeStopEdit == 2)
             {
                 solidColor2 = c;
@@ -2352,6 +2476,17 @@ namespace AulaRgbApp
             lblBlueVal.Text = c.B.ToString();
             activeBrushColor = c;
             if (pnlBrushPreview != null) pnlBrushPreview.BackColor = c;
+        }
+
+        private void SetRgbSliders(Color c, bool applyLive = true)
+        {
+            updatingSliders = true;
+            slRed.Value = c.R;
+            slGreen.Value = c.G;
+            slBlue.Value = c.B;
+            updatingSliders = false;
+
+            UpdateColorUiFromColor(c);
             SyncAudioMeterColors();
             if (applyLive) ApplyColorLive();
         }
@@ -2390,12 +2525,20 @@ namespace AulaRgbApp
 
             string msg = $"Xung đột: App hãng ({proc}) đang chạy nền! Hãy tắt hẳn {proc} (kể cả dưới khay hệ thống) để tránh xung đột LED.";
             SetError(msg);
-            if (showPopup && !string.Equals(lastConflictWarnedProc, proc, StringComparison.OrdinalIgnoreCase))
+            if (showPopup && !isShowingConflictPopup && !string.Equals(lastConflictWarnedProc, proc, StringComparison.OrdinalIgnoreCase))
             {
                 lastConflictWarnedProc = proc;
                 if (Visible && !IsDisposed)
                 {
-                    MessageBox.Show(this, msg, $"{AppBrandName} — Cảnh báo xung đột", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    isShowingConflictPopup = true;
+                    try
+                    {
+                        MessageBox.Show(this, msg, $"{AppBrandName} — Cảnh báo xung đột", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    finally
+                    {
+                        isShowingConflictPopup = false;
+                    }
                 }
                 else
                 {
@@ -2568,7 +2711,8 @@ namespace AulaRgbApp
                 ForeColor = TextPrimary
             })
             {
-                var tb = new TextBox
+                using (var dlgFont = new Font("Consolas", 9.5f))
+                using (var tb = new TextBox
                 {
                     Dock = DockStyle.Fill,
                     Multiline = true,
@@ -2577,11 +2721,13 @@ namespace AulaRgbApp
                     WordWrap = false,
                     BackColor = BgPanel,
                     ForeColor = TextPrimary,
-                    Font = new Font("Consolas", 9.5f),
+                    Font = dlgFont,
                     Text = string.IsNullOrWhiteSpace(list) ? "(Không tìm thấy thiết bị HID nào)" : list
-                };
-                dlg.Controls.Add(tb);
-                dlg.ShowDialog(this);
+                })
+                {
+                    dlg.Controls.Add(tb);
+                    dlg.ShowDialog(this);
+                }
             }
         }
 
@@ -2601,23 +2747,18 @@ namespace AulaRgbApp
             Location = loc,
             AutoSize = true,
             UseMnemonic = false,
-            Font = new Font("Segoe UI Semibold", 10f),
+            Font = FontSemibold10,
             ForeColor = TextPrimary
         };
 
-        private static Label MakeMutedLabel(string text, Point loc, Size? size = null)
+        private static Label MakeMutedLabel(string text, Point loc) => new Label
         {
-            var l = new Label
-            {
-                Text = text,
-                Location = loc,
-                ForeColor = TextMuted,
-                UseMnemonic = false
-            };
-            if (size.HasValue) l.Size = size.Value;
-            else l.AutoSize = true;
-            return l;
-        }
+            Text = text,
+            Location = loc,
+            AutoSize = true,
+            ForeColor = TextMuted,
+            UseMnemonic = false
+        };
 
         private static ModernButton MakeButton(string text, Color bg, int w, int h) => new ModernButton
         {
@@ -2645,7 +2786,7 @@ namespace AulaRgbApp
                 Size = new Size(52, 20),
                 TextAlign = ContentAlignment.MiddleRight,
                 ForeColor = accentColor,
-                Font = new Font("Consolas", 10f, FontStyle.Bold)
+                Font = FontMono
             };
             var slider = new ModernSlider
             {
@@ -2878,11 +3019,8 @@ namespace AulaRgbApp
 
                 if (!string.IsNullOrEmpty(LabelText))
                 {
-                    using (var f = new Font("Segoe UI Semibold", 9.5f))
-                    {
-                        TextRenderer.DrawText(e.Graphics, LabelText, f, rect, Color.White,
-                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                    }
+                    TextRenderer.DrawText(e.Graphics, LabelText, FontSemibold95, rect, Color.White,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 }
             }
         }
@@ -2912,7 +3050,6 @@ namespace AulaRgbApp
         private sealed class ModernDropdown : Control
         {
             private readonly List<string> items = new List<string>();
-            private readonly HashSet<int> disabledIndices = new HashSet<int>();
             private int selectedIndex = -1;
             private bool hovered;
             private ToolStripDropDown activeMenu;
@@ -2923,7 +3060,7 @@ namespace AulaRgbApp
             {
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
                 Cursor = Cursors.Hand;
-                Font = new Font("Segoe UI", 9.5f);
+                Font = FontRegular;
                 ForeColor = TextPrimary;
             }
 
@@ -2933,27 +3070,6 @@ namespace AulaRgbApp
                 items.AddRange(newItems);
                 if (items.Count > 0 && selectedIndex < 0) selectedIndex = 0;
                 Invalidate();
-            }
-
-            public void SetDisabledIndices(IEnumerable<int> indices)
-            {
-                disabledIndices.Clear();
-                if (indices != null)
-                {
-                    foreach (int i in indices) disabledIndices.Add(i);
-                }
-                Invalidate();
-            }
-
-            public bool IsItemDisabled(int idx) => disabledIndices.Contains(idx);
-
-            public int FirstEnabledIndex()
-            {
-                for (int i = 0; i < items.Count; i++)
-                {
-                    if (!disabledIndices.Contains(i)) return i;
-                }
-                return items.Count > 0 ? 0 : -1;
             }
 
             public object SelectedItem => (selectedIndex >= 0 && selectedIndex < items.Count) ? items[selectedIndex] : null;
@@ -2978,7 +3094,6 @@ namespace AulaRgbApp
             private sealed class DarkScrollList : Control
             {
                 private readonly List<string> rows;
-                private readonly HashSet<int> disabled;
                 private readonly int itemH;
                 private readonly int maxVis;
                 private int selIdx;
@@ -2989,10 +3104,9 @@ namespace AulaRgbApp
                 private int dragStartTop;
                 public Action<int> OnPick;
 
-                public DarkScrollList(List<string> rows, HashSet<int> disabled, int selectedIndex, int itemH, int maxVis, int width, Font font)
+                public DarkScrollList(List<string> rows, int selectedIndex, int itemH, int maxVis, int width, Font font)
                 {
                     this.rows = rows;
-                    this.disabled = disabled ?? new HashSet<int>();
                     selIdx = selectedIndex;
                     this.itemH = itemH;
                     this.maxVis = maxVis;
@@ -3026,7 +3140,7 @@ namespace AulaRgbApp
                         return;
                     }
                     int idx = topIdx + (e.Y - 4) / itemH;
-                    if (idx >= 0 && idx < rows.Count && !disabled.Contains(idx)) OnPick?.Invoke(idx);
+                    if (idx >= 0 && idx < rows.Count) OnPick?.Invoke(idx);
                 }
 
                 protected override void OnMouseMove(MouseEventArgs e)
@@ -3041,7 +3155,7 @@ namespace AulaRgbApp
                         return;
                     }
                     int idx = (e.X < Width - (MaxTop > 0 ? 14 : 0)) ? topIdx + (e.Y - 4) / itemH : -1;
-                    if (idx < 0 || idx >= rows.Count || disabled.Contains(idx)) idx = -1;
+                    if (idx < 0 || idx >= rows.Count) idx = -1;
                     if (idx != hoverIdx) { hoverIdx = idx; Invalidate(); }
                 }
 
@@ -3071,9 +3185,8 @@ namespace AulaRgbApp
                         int i = topIdx + v;
                         if (i >= rows.Count) break;
                         var rowRect = new Rectangle(5, 4 + v * itemH + 1, Width - 5 - rightPad, itemH - 2);
-                        bool isDis = disabled.Contains(i);
-                        bool isSel = i == selIdx && !isDis;
-                        bool isHov = i == hoverIdx && !isDis;
+                        bool isSel = i == selIdx;
+                        bool isHov = i == hoverIdx;
 
                         if (isHov || isSel)
                         {
@@ -3089,9 +3202,8 @@ namespace AulaRgbApp
                         }
 
                         var txtRect = new Rectangle(rowRect.X + 12, rowRect.Y, rowRect.Width - 16, rowRect.Height);
-                        string label = isDis ? $"{rows[i]} [Cắm dây]" : rows[i];
-                        Color fg = isDis ? Color.FromArgb(95, 102, 120) : (isSel ? Color.White : TextPrimary);
-                        TextRenderer.DrawText(e.Graphics, label, Font, txtRect, fg,
+                        Color fg = isSel ? Color.White : TextPrimary;
+                        TextRenderer.DrawText(e.Graphics, rows[i], Font, txtRect, fg,
                             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                     }
 
@@ -3123,7 +3235,7 @@ namespace AulaRgbApp
                     AutoSize = true
                 };
 
-                var list = new DarkScrollList(items, disabledIndices, selectedIndex, 30, 10, dropW, Font);
+                var list = new DarkScrollList(items, selectedIndex, 30, 10, dropW, Font);
                 list.OnPick = idx =>
                 {
                     SelectedIndex = idx;
@@ -3273,7 +3385,7 @@ namespace AulaRgbApp
             {
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
                 Cursor = Cursors.Hand;
-                Font = new Font("Segoe UI Semibold", 8f);
+                Font = FontKeyCap;
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -3314,12 +3426,9 @@ namespace AulaRgbApp
 
                 if (!string.IsNullOrEmpty(layerBadge))
                 {
-                    using (var bf = new Font("Segoe UI", 6.5f, FontStyle.Bold))
-                    {
-                        Color bc = isDimmedOtherLayer ? Color.FromArgb(160, 170, 195) : Color.FromArgb(255, 215, 100);
-                        TextRenderer.DrawText(e.Graphics, layerBadge, bf, new Rectangle(2, 2, Width - 5, 12),
-                            bc, TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
-                    }
+                    Color bc = isDimmedOtherLayer ? Color.FromArgb(160, 170, 195) : Color.FromArgb(255, 215, 100);
+                    TextRenderer.DrawText(e.Graphics, layerBadge, FontTinyBold, new Rectangle(2, 2, Width - 5, 12),
+                        bc, TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
                 }
             }
         }
